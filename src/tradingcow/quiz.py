@@ -192,6 +192,13 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
             end.add_field(name="\U0001F451 Winner", value=f"<@{ranked[0][0]}> with **{ranked[0][1]}** points")
         end.set_footer(text="Right answer: 10 points + 1 per second left. Play again with /osrsquiz")
         await poster.send(embed=end)
+        if ranked and ranked[0][1] > 0 and not game.stopped:
+            top = [uid for uid, pts in ranked if pts == ranked[0][1]]
+            who = " and ".join(f"<@{u}>" for u in top)
+            await poster.send(
+                content=(f"\U0001F389\U0001F451 Big shoutout to {who} for winning the OSRS quiz with "
+                         f"**{ranked[0][1]} points**! GG everyone \U0001F44F"),
+                allowed_mentions=discord.AllowedMentions(users=True))
     except Exception:
         log.exception("OSRS quiz crashed")
     finally:
