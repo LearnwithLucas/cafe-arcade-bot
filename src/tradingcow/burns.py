@@ -16,7 +16,7 @@ import time
 import discord
 from discord import app_commands
 
-PRESENCE = os.getenv("TC_PRESENCE_INTENT", "0") == "1"
+PRESENCE = os.getenv("TC_PRESENCE_INTENT", "1") == "1"
 COOLDOWN = 30  # seconds between burns per server
 POOL_SIZE = 300
 

@@ -112,7 +112,7 @@ def parse_gp(text: str) -> int | None:
 class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
     def __init__(self, db_path: Path, guild_ids: list[int], alert_channel_id: int | None, dump_min_drop: float) -> None:
         intents = discord.Intents.default()
-        if os.getenv("TC_PRESENCE_INTENT", "0") == "1":  # only after switching both on in the Developer Portal
+        if os.getenv("TC_PRESENCE_INTENT", "1") == "1":  # only after switching both on in the Developer Portal
             intents.members = True
             intents.presences = True
         super().__init__(command_prefix="!tc-unused ", intents=intents, help_command=None)
