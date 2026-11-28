@@ -21,6 +21,7 @@ from . import market
 from .quest_comp import QuestCompMixin
 from .sotw import SotwMixin
 from .quiz import setup_quiz
+from .burns import remember_user, setup_burns
 from .bingo import setup_bingo
 from .store import Store
 from .wiki import Wiki
@@ -110,7 +111,11 @@ def parse_gp(text: str) -> int | None:
 
 class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
     def __init__(self, db_path: Path, guild_ids: list[int], alert_channel_id: int | None, dump_min_drop: float) -> None:
-        super().__init__(command_prefix="!tc-unused ", intents=discord.Intents.default(), help_command=None)
+        intents = discord.Intents.default()
+        if os.getenv("TC_PRESENCE_INTENT", "0") == "1":  # only after switching both on in the Developer Portal
+            intents.members = True
+            intents.presences = True
+        super().__init__(command_prefix="!tc-unused ", intents=intents, help_command=None)
         self.store = Store(db_path)
         self.wiki = Wiki()
         self.guild_ids = guild_ids
@@ -138,6 +143,7 @@ class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
         else:
             await self.qc_archive_setup()  # archived after the November 2026 competition; set QC_ENABLED=1 to revive
         setup_quiz(self)  # /osrsquiz
+        setup_burns(self)  # /randomburn, /noburn
         if os.getenv("BINGO_ENABLED", "0") == "1":  # bingo is parked; the test channel is used for SOTW now
             await setup_bingo(self)  # /bingo_submit, /bingo_settings
         await self.sotw_setup()  # Skill of the Week from Wise Old Man: /sotw_settings and its loop
@@ -167,6 +173,14 @@ class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
         await self.sotw_tracker.close()
         await self.store.close()
         await super().close()
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        # Everyone who uses TradingCow joins the /randomburn pool (unless they opt out with /noburn).
+        if interaction.user and not interaction.user.bot:
+            try:
+                await remember_user(self.store, interaction.user.id)
+            except Exception:
+                pass
 
     async def on_ready(self) -> None:
         log.info("TradingCow logged in as %s", self.user)
@@ -774,6 +788,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
+        "/randomburn: roast a random clan member \u00b7 /noburn: opt out\n"
         "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
         "/sotw_settings: Skill of the Week board, competition and admins (admins)\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
