@@ -61,10 +61,52 @@ class Poster:
         return await self.interaction.followup.send(wait=True, **kwargs)
 
 
-def question_embed(n: int, total: int, question: str, options: list[str]) -> discord.Embed:
-    e = discord.Embed(title=f"Question {n} of {total}", description=f"**{question}**", color=COLOR)
-    e.add_field(name="Options", value="\n".join(f"**{LETTERS[i]}.** {o}" for i, o in enumerate(options)), inline=False)
+KEYCAPS = ["\U0001F1E6", "\U0001F1E7", "\U0001F1E8", "\U0001F1E9"]  # regional indicator A to D
+
+
+def progress_bar(n: int, total: int, width: int = 10) -> str:
+    filled = round(width * n / total)
+    return "\U0001F7E9" * filled + "\u2B1B" * (width - filled)
+
+
+def question_embed(n: int, total: int, question: str, options: list[str], correct: int | None = None,
+                   ends: int | None = None, last: bool = False) -> discord.Embed:
+    """While open: options with a countdown. Revealed (correct set): the right answer ticked, the rest struck out."""
+    lines = []
+    for i, o in enumerate(options):
+        if correct is None:
+            lines.append(f"{KEYCAPS[i]}  {o}")
+        elif i == correct:
+            lines.append(f"\u2705  **{o}**")
+        else:
+            lines.append(f"\u274C  ~~{o}~~")
+    e = discord.Embed(title=f"\u2753 Question {n} of {total}", color=COLOR if correct is None else 0x2ECC71,
+                      description=f"### {question}\n\n" + "\n".join(lines))
+    if correct is None:
+        e.add_field(name="\u23F3 Time left", value=f"<t:{ends}:R>", inline=True)
+        e.add_field(name="How to answer", value="Type **A**, **B**, **C** or **D** in the chat", inline=True)
+    else:
+        e.add_field(name="Answer", value=f"**{LETTERS[correct]}. {options[correct]}**", inline=True)
+        e.add_field(name="Next", value="That was the last one!" if last else f"Next question in {PAUSE} seconds", inline=True)
+    e.set_footer(text=f"{progress_bar(n, total)}  {n}/{total}")
     return e
+
+
+class StopView(discord.ui.View):
+    """A Stop button under each question. Only the person who started the quiz or a server admin can use it."""
+
+    def __init__(self, game: "Game") -> None:
+        super().__init__(timeout=SECONDS + PAUSE + 10)
+        self.game = game
+
+    @discord.ui.button(label="Stop quiz", style=discord.ButtonStyle.danger, emoji="\u23F9\uFE0F")
+    async def stop_quiz(self, interaction: discord.Interaction, _b: discord.ui.Button) -> None:
+        from .bot import can_configure  # late import, bot.py imports this module
+        if interaction.user.id != self.game.host_id and not can_configure(interaction):
+            await interaction.response.send_message("Only the person who started the quiz can stop it.", ephemeral=True)
+            return
+        self.game.stopped = True
+        await interaction.response.send_message("\u23F9\uFE0F Stopping the quiz after this question.", ephemeral=True)
 
 
 async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
@@ -77,20 +119,21 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
             options = [answer, *wrong]
             random.shuffle(options)
             correct = options.index(answer)
-            embed = question_embed(n, total, question, options)
-            embed.add_field(name="Time left", value=f"<t:{int(time.time()) + SECONDS}:R>", inline=False)
-            embed.set_footer(text="Type A, B, C or D in the chat!")
-            msg = await poster.send(embed=embed)
+            ends = int(time.time()) + SECONDS
+            msg = await poster.send(embed=question_embed(n, total, question, options, ends=ends), view=StopView(game))
             await asyncio.sleep(SECONDS)
-
-            done = question_embed(n, total, question, options)
-            done.add_field(name="✅ Answer", value=f"**{LETTERS[correct]}. {answer}**", inline=False)
-            done.set_footer(text="Next question in 5 seconds..." if n < total and not game.stopped else "That was the last one!")
-            await msg.edit(embed=done)
-            if n < total and not game.stopped:
+            last = n == total or game.stopped
+            await msg.edit(embed=question_embed(n, total, question, options, correct=correct, last=last), view=None)
+            if not last:
                 await asyncio.sleep(PAUSE)
-        end = discord.Embed(title="Quiz stopped" if game.stopped else "Quiz finished!", color=COLOR,
-                            description="Thanks for playing! Start a new round with /osrsquiz.")
+        done = n if game.questions else 0
+        if game.stopped:
+            end = discord.Embed(title="\u23F9\uFE0F Quiz stopped", color=0x95A5A6,
+                                description=f"Stopped after {done} of {total} questions. Start a new round with **/osrsquiz**.")
+        else:
+            end = discord.Embed(title="\U0001F3C1 Quiz finished!", color=COLOR,
+                                description=f"That was all {total} questions. Thanks for playing!\n"
+                                            "Who got the most right? Start a new round with **/osrsquiz**.")
         await poster.send(embed=end)
     except Exception:
         log.exception("OSRS quiz crashed")
@@ -138,13 +181,15 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
         return
     game = Game(interaction.channel_id, interaction.user.id, await pick_questions(interaction.client.store, questions))
     GAMES[interaction.channel_id] = game
-    await interaction.response.send_message(embed=discord.Embed(
-        title="⚔️ OSRS Quiz",
-        description=(f"{interaction.user.mention} started a quiz with **{len(game.questions)} questions**.\n"
-                     f"Each question has 4 options and {SECONDS} seconds on the clock. Type your answer (A, B, C or D) "
-                     f"in the chat. Then the right answer shows, and the next question follows {PAUSE} seconds later.\n\n"
-                     "First question in 5 seconds..."),
-        color=COLOR))
+    intro = discord.Embed(
+        title="\u2694\uFE0F OSRS Quiz",
+        description=f"{interaction.user.mention} started a quiz with **{len(game.questions)} questions**!",
+        color=COLOR)
+    intro.add_field(name="\U0001F4DD How to play", value="Type **A**, **B**, **C** or **D** in the chat", inline=True)
+    intro.add_field(name="\u23F3 Time", value=f"{SECONDS} seconds per question", inline=True)
+    intro.add_field(name="\u23F9\uFE0F Stop", value="Button under each question", inline=True)
+    intro.set_footer(text=f"First question in 5 seconds... \u00b7 {len(QUESTIONS)} questions in the pool, no repeats")
+    await interaction.response.send_message(embed=intro)
     task = asyncio.create_task(run_game(Poster(interaction), game, delay=5))
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
