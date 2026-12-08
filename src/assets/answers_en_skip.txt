@@ -1,0 +1,42 @@
+# Words from the English frequency list that should not be answers:
+# swearing, sexual terms, and violent or upsetting topics that make a bad
+# public puzzle. They still count as valid guesses. One per line.
+abortion
+beheaded
+bitching
+cocaine
+corpse
+corpses
+crap
+damn
+damned
+enslaved
+erection
+feces
+genocide
+heroin
+lynch
+massacre
+midget
+molested
+penises
+poop
+pooped
+queer
+raped
+rapes
+rapists
+slave
+slavery
+slaves
+sluts
+sperm
+stripper
+suicidal
+suicide
+suicides
+torture
+tortured
+urine
+vaginal
+whores

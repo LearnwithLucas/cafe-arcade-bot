@@ -21,7 +21,7 @@ from src.db.repo.economy_repo import GUILD_NL
 
 class DutchWordChainGame:
     """
-    Dutch Word Chain — identical logic to WordChainGame but uses words_nl.txt
+    Dutch Word Chain — identical logic to WordChainGame but uses the Dutch word list (OpenTaal)
     and awards beans to guild_id='nl'.
     """
 
