@@ -729,7 +729,8 @@ async def watch_remove(interaction: discord.Interaction, watch_id: int) -> None:
 
 
 # Clan admins: Discord user ids or role ids. TRADINGCOW_ADMIN_IDS on Render adds more.
-DEFAULT_ADMIN_IDS = {1280230081012174898, 797565657864470549, 1460959431893454951}
+DEFAULT_ADMIN_IDS = {1280230081012174898, 797565657864470549, 1460959431893454951,
+                     1141661962929975326, 578033255476101121, 1462697424588902655, 988997750765027348}
 ADMIN_IDS = DEFAULT_ADMIN_IDS | {int(x) for x in re.split(r"[,\s]+", os.getenv("TRADINGCOW_ADMIN_IDS", "")) if x.strip().isdigit()}
 
 
