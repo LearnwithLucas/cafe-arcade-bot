@@ -728,14 +728,19 @@ async def watch_remove(interaction: discord.Interaction, watch_id: int) -> None:
     await interaction.response.send_message("Removed." if ok else "No watch with that number.", ephemeral=True)
 
 
-ADMIN_IDS = {int(x) for x in re.split(r"[,\s]+", os.getenv("TRADINGCOW_ADMIN_IDS", "")) if x.strip().isdigit()}
+# Clan admins: Discord user ids or role ids. TRADINGCOW_ADMIN_IDS on Render adds more.
+DEFAULT_ADMIN_IDS = {1280230081012174898, 797565657864470549, 1460959431893454951}
+ADMIN_IDS = DEFAULT_ADMIN_IDS | {int(x) for x in re.split(r"[,\s]+", os.getenv("TRADINGCOW_ADMIN_IDS", "")) if x.strip().isdigit()}
 
 
 def can_configure(interaction: discord.Interaction) -> bool:
-    """TRADINGCOW_ADMIN_IDS decides when set; otherwise anyone who can manage channels."""
-    if ADMIN_IDS:
-        return interaction.user.id in ADMIN_IDS
-    perms = getattr(interaction.user, "guild_permissions", None)
+    """Admins: a user or role id in ADMIN_IDS, or anyone who can manage channels."""
+    user = interaction.user
+    if user.id in ADMIN_IDS:
+        return True
+    if any(r.id in ADMIN_IDS for r in getattr(user, "roles", [])):
+        return True
+    perms = getattr(user, "guild_permissions", None)
     return bool(perms and (perms.manage_channels or perms.administrator))
 
 
@@ -791,7 +796,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
-        "/grind start, finish, cancel: XP race for the whole clan (mods)\n"
+        "/grind start, status, finish, cancel: XP race for the whole clan (admins)\n"
         "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))

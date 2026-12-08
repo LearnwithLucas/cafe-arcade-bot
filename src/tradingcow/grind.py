@@ -19,7 +19,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 
 import aiohttp
@@ -38,19 +37,17 @@ START_HOP = int(os.getenv("GRIND_START_HOP_SECONDS", "120"))  # time to hop befo
 END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # time to hop before the final read
 WORKERS = 2      # parallel hiscores lookups
 PACE = 1.0       # seconds each worker waits between lookups (about 90 seconds for 170 players)
-SKILLS = ["Mining", "Woodcutting", "Fishing", "Thieving", "Agility", "Hunter", "Cooking", "Firemaking",
-          "Smithing", "Crafting", "Fletching", "Runecraft", "Herblore", "Farming", "Construction", "Prayer",
-          "Magic", "Ranged", "Attack", "Strength", "Defence", "Hitpoints", "Slayer"]
-ADMIN_IDS = {int(x) for x in re.split(r"[,\s]+", os.getenv("TRADINGCOW_ADMIN_IDS", "")) if x.strip().isdigit()}
+# The admin picks the skill when running /grind start; no default, so nothing gives it away beforehand.
+SKILLS = sorted(["Mining", "Woodcutting", "Fishing", "Thieving", "Agility", "Hunter", "Cooking", "Firemaking",
+                 "Smithing", "Crafting", "Fletching", "Runecraft", "Herblore", "Farming", "Construction", "Prayer",
+                 "Magic", "Ranged", "Attack", "Strength", "Defence", "Hitpoints", "Slayer"])
 MEDALS = ["\U0001F947", "\U0001F948", "\U0001F949"]
 
 
 def is_mod(interaction: discord.Interaction) -> bool:
-    """Same rule as /tc_channel: TRADINGCOW_ADMIN_IDS when set, otherwise anyone who can manage channels."""
-    if ADMIN_IDS:
-        return interaction.user.id in ADMIN_IDS
-    perms = getattr(interaction.user, "guild_permissions", None)
-    return bool(perms and (perms.manage_channels or perms.administrator))
+    """Same admins as /tc_channel: the clan admin users or roles, or anyone who can manage channels."""
+    from .bot import can_configure  # late import, bot.py imports this module
+    return can_configure(interaction)
 
 
 def results(race: dict) -> list[dict]:
@@ -211,15 +208,15 @@ grind_group = app_commands.Group(name="grind", description="XP race for clan eve
 async def _mod_only(interaction: discord.Interaction) -> bool:
     if is_mod(interaction):
         return True
-    await interaction.response.send_message("Only mods can run this.", ephemeral=True)
+    await interaction.response.send_message("Only clan admins can run this.", ephemeral=True)
     return False
 
 
 @grind_group.command(name="start", description="Start an XP race for the whole clan (mods)")
-@app_commands.describe(skill="Skill to race in", minutes="How long the race runs", prizes="Prizes, comma separated",
+@app_commands.describe(skill="Skill to race in (kept secret until you run this)", minutes="How long the race runs", prizes="Prizes, comma separated",
                        hop_seconds="Seconds everyone gets to hop worlds before GO")
 @app_commands.choices(skill=[app_commands.Choice(name=s, value=s) for s in SKILLS])
-async def grind_start(interaction: discord.Interaction, skill: str = "Mining",
+async def grind_start(interaction: discord.Interaction, skill: str,
                       minutes: app_commands.Range[int, 1, 180] = 20, prizes: str = "3M, 2M, 1M",
                       hop_seconds: app_commands.Range[int, 30, 600] = START_HOP) -> None:
     if not await _mod_only(interaction):
@@ -246,6 +243,28 @@ async def grind_start(interaction: discord.Interaction, skill: str = "Mining",
         f"All {len(names)} clan members on Wise Old Man are tracked automatically. "
         f"Only XP that shows on the official hiscores counts, and they update when you hop or log out.",
         allowed_mentions=discord.AllowedMentions.none())
+
+
+@grind_group.command(name="status", description="Where the race is: countdown, players read, problems (admins)")
+async def grind_status(interaction: discord.Interaction) -> None:
+    if not await _mod_only(interaction):
+        return
+    race = await interaction.client.grind_get()
+    if not race:
+        await interaction.response.send_message("No race. Start one with /grind start.", ephemeral=True)
+        return
+    players = race["players"].values()
+    started = sum(1 for p in players if p.get("start") is not None)
+    unranked = sum(1 for p in players if p.get("unranked"))
+    step = {"hop_start": f"Hop countdown, GO <t:{race.get('go_at', 0)}:R>",
+            "running": f"Running, ends <t:{race.get('ends_at', 0)}:R>",
+            "hop_end": f"Time's up, results <t:{race.get('final_at', 0)}:R>",
+            "reading": "Reading the final XP",
+            "done": "Finished, results posted"}.get(race["state"], race["state"])
+    await interaction.response.send_message(
+        f"**{race['skill']} race, {race['minutes']} min.** {step}.\n"
+        f"{len(race['players'])} clan members, start XP read for {started}, {unranked} unranked in {race['skill']}.",
+        ephemeral=True)
 
 
 @grind_group.command(name="finish", description="End the race now and post the results (mods)")
