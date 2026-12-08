@@ -177,8 +177,6 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bo
         if self.backfill_task:
             self.backfill_task.cancel()
         await self.wiki.close()
-        if hasattr(self, "_grind_hs"):
-            await self._grind_hs.close()
         if hasattr(self, "wom"):  # only exists while Skill of the Week is on
             await self.wom.close()
             await self.sotw_tracker.close()
