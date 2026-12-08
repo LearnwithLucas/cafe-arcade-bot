@@ -277,6 +277,21 @@ class RsnModal(discord.ui.Modal):
             await bot.sotw_refresh()
 
 
+class SotwOffView(discord.ui.View):
+    """Catches clicks on the buttons of the old SOTW board while Skill of the Week is off."""
+    OFF_MSG = "Skill of the Week is paused right now. Keep an eye on the clan announcements for the next event."
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        for cid in ("sotw:update", "sotw:rank", "sotw:all"):
+            btn = discord.ui.Button(label=cid, custom_id=cid)
+            btn.callback = self._reply
+            self.add_item(btn)
+
+    async def _reply(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(self.OFF_MSG, ephemeral=True)
+
+
 class SotwView(discord.ui.View):
     def __init__(self, cid: int | None = None) -> None:
         super().__init__(timeout=None)
@@ -444,6 +459,11 @@ async def sotw_settings_cmd(interaction: discord.Interaction) -> None:
 
 class SotwMixin:
     """Mixed into TradingCow."""
+
+    async def sotw_off_setup(self) -> None:
+        """Skill of the Week paused: no command, no loops, no Wise Old Man or hiscores calls.
+        Settings stay in the database. Old board buttons answer politely. Set SOTW_ENABLED=1 to bring it back."""
+        self.add_view(SotwOffView())
 
     async def sotw_setup(self) -> None:
         self.wom = WOM()
