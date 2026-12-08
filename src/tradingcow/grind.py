@@ -1,16 +1,17 @@
 """XP race for clan events (Elf's 20-Minute Grind): who gains the most XP in one skill in a set time.
 
 Everyone in the clan's Wise Old Man group is tracked automatically. Nobody has to sign up.
+XP comes from Wise Old Man, which reads the official hiscores. Those only change when a player hops
+worlds or logs out. So a race goes:
+1. An admin runs /grind start. The bot makes a Wise Old Man competition for the race (startsAt = GO) and
+   tells everyone to hop worlds now, so XP from before the race is on the hiscores.
+2. At GO the clock starts. While players skill, the bot asks Wise Old Man to update every member: the
+   start snapshots. That is safe because nobody hops during the race, so the hiscores still show their start XP.
+3. When time is up the bot tells everyone to stop and hop again, then updates every member once more
+   (and a second time for those it read early with no gain). The results are the competition's gains.
+4. The admin who ran /grind start gets a DM with anyone who hopped late. Nobody is left out of the results.
 
-The official hiscores only change when a player hops worlds or logs out. So a race goes:
-1. A mod runs /grind start. The bot tells everyone to hop worlds now (so XP from before the race
-   is on the hiscores) and counts down to GO.
-2. At GO the clock starts. While players skill, the bot reads every member's XP: the start point.
-   That is safe because nobody hops during the race, so the hiscores still show their start XP.
-3. When time is up the bot tells everyone to stop and hop again, waits a few minutes, reads
-   everyone again and posts everyone who gained XP, with the prizes.
-
-/grind finish ends early (or reads the results again), /grind cancel stops it.
+/grind finish ends early (or posts the results again), /grind cancel stops it.
 The race is saved in the database, so a restart or deploy in the middle picks it up again.
 """
 from __future__ import annotations
@@ -21,8 +22,7 @@ import logging
 import os
 import random
 import time
-from datetime import datetime
-
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -31,18 +31,21 @@ from discord import app_commands
 from discord.ext import tasks
 
 from .sotw import API as WOM_API, GROUP_ID, USER_AGENT
-from .sotw_tracker import Tracker
 
 log = logging.getLogger("tradingcow.grind")
 
 KEY = "grind:race"
+READS_KEY = "grind:reads"  # the bot's own Wise Old Man reads, kept apart so the clock and the reads never overwrite each other
 GRIND_CHANNEL_ID = int(os.getenv("GRIND_CHANNEL_ID", "1560197183670853682"))  # all public race posts go here
 COLOR = 0x2E8B57
 START_HOP = int(os.getenv("GRIND_START_HOP_SECONDS", "120"))  # time to hop before GO
-END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # how long the bot watches for hops after time's up
-LATE_AFTER = int(os.getenv("GRIND_LATE_SECONDS", "60"))        # hops seen only after this are reported to the admin
-WORKERS = 2      # parallel hiscores lookups
-PACE = 1.0       # seconds each worker waits between lookups (about 90 seconds for 170 players)
+END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # read again anyone read before this, with no gain yet
+LATE_AFTER = int(os.getenv("GRIND_LATE_SECONDS", "60"))        # final updates start here; unchanged after this = late
+WOM_WINDOW = int(os.getenv("GRIND_WOM_WINDOW_SECONDS", "1800"))  # competition stays open this long after time's up
+WOM_KEY = os.getenv("WOM_API_KEY", "")
+WOM_GROUP_CODE = os.getenv("WOM_GROUP_CODE", "")  # optional: links the race competition to the clan group
+# Wise Old Man allows 20 requests a minute without an API key, 100 with one.
+PACE = float(os.getenv("GRIND_WOM_PACE", "0.7" if WOM_KEY else "3.2"))
 # The admin picks the skill when running /grind start; no default, so nothing gives it away beforehand.
 SKILLS = sorted(["Mining", "Woodcutting", "Fishing", "Thieving", "Agility", "Hunter", "Cooking", "Firemaking",
                  "Smithing", "Crafting", "Fletching", "Runecraft", "Herblore", "Farming", "Construction", "Prayer",
@@ -56,32 +59,120 @@ def is_mod(interaction: discord.Interaction) -> bool:
     return can_configure(interaction)
 
 
-def results(race: dict) -> list[dict]:
-    """Players who gained XP, most first."""
-    rows = []
-    for name, p in race["players"].items():
-        if p.get("start") is None or p.get("end") is None:
-            continue
-        gained = p["end"] - p["start"]
-        if gained > 0:
-            rows.append({"rsn": name, "gained": gained})
-    return sorted(rows, key=lambda r: (-r["gained"], r["rsn"].lower()))
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-async def group_members(group_id: int = GROUP_ID) -> list[str]:
-    """Display names of everyone in the clan's Wise Old Man group."""
-    return list(await group_activity(group_id))
+def unix(s: str) -> int:
+    return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()) if s else 0
+
+
+def metric(skill: str) -> str:
+    return skill.lower()
+
+
+# -------------------------------------------------------------------- Wise Old Man
+
+def wom_session() -> aiohttp.ClientSession:
+    headers = {"User-Agent": USER_AGENT}
+    if WOM_KEY:
+        headers["x-api-key"] = WOM_KEY
+    return aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=40))
+
+
+async def wom(s: aiohttp.ClientSession, method: str, path: str, body: dict | None = None, tries: int = 3):
+    """One Wise Old Man call. Waits and tries again when rate limited. Raises RuntimeError on failure."""
+    for attempt in range(tries):
+        async with s.request(method, f"{WOM_API}{path}", json=body) as r:
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                data = None
+            if r.status == 429 and attempt < tries - 1:
+                await asyncio.sleep(min(90, int(r.headers.get("Retry-After") or 30) + 1))
+                continue
+            if r.status >= 400:
+                msg = data.get("message") if isinstance(data, dict) else data
+                raise RuntimeError(f"Wise Old Man {r.status}: {msg}")
+            return data
+    raise RuntimeError("Wise Old Man kept rate limiting")
 
 
 async def group_activity(group_id: int = GROUP_ID) -> dict[str, str]:
     """Every member's display name with when Wise Old Man last saw their XP change (ISO time, "" if never)."""
-    async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
-                                     timeout=aiohttp.ClientTimeout(total=30)) as s:
-        async with s.get(f"{WOM_API}/groups/{group_id}") as r:
-            data = await r.json(content_type=None)
-            if r.status != 200:
-                raise RuntimeError(f"Wise Old Man {r.status}")
+    async with wom_session() as s:
+        data = await wom(s, "GET", f"/groups/{group_id}")
     return {m["player"]["displayName"]: m["player"].get("lastChangedAt") or "" for m in data.get("memberships", [])}
+
+
+async def group_members(group_id: int = GROUP_ID) -> list[str]:
+    """Display names, most recently active first (so likely racers are updated first)."""
+    act = await group_activity(group_id)
+    return sorted(act, key=lambda n: act[n], reverse=True)
+
+
+async def group_xp(skill: str, group_id: int = GROUP_ID) -> dict[str, int]:
+    """What Wise Old Man has stored for every member in one skill. One call, updates nobody."""
+    async with wom_session() as s:
+        data = await wom(s, "GET", f"/groups/{group_id}/hiscores?metric={metric(skill)}&limit=500")
+    out = {}
+    for row in data or []:
+        xp = (row.get("data") or {}).get("experience")
+        if isinstance(xp, int) and xp >= 0:
+            out[row["player"]["displayName"]] = xp
+    return out
+
+
+async def update_xp(s: aiohttp.ClientSession, name: str, skill: str) -> int | None:
+    """Ask Wise Old Man to update one player (it reads the hiscores and saves a snapshot). Returns their XP."""
+    data = await wom(s, "POST", f"/players/{name}", tries=2)
+    snap = (data or {}).get("latestSnapshot") or {}
+    xp = (((snap.get("data") or {}).get("skills") or {}).get(metric(skill)) or {}).get("experience")
+    return xp if isinstance(xp, int) and xp >= 0 else None
+
+
+async def create_competition(skill: str, starts: int, ends: int, names: list[str]) -> dict:
+    body = {"title": f"{skill} XP race", "metric": metric(skill), "startsAt": iso(starts), "endsAt": iso(ends)}
+    if WOM_GROUP_CODE:
+        body.update(groupId=GROUP_ID, groupVerificationCode=WOM_GROUP_CODE)
+    else:
+        body["participants"] = names
+    async with wom_session() as s:
+        data = await wom(s, "POST", "/competitions", body, tries=1)
+    comp = data.get("competition", data)
+    return {"id": comp["id"], "code": data.get("verificationCode") or comp.get("verificationCode", "")}
+
+
+async def competition_gains(comp_id: int) -> list[dict]:
+    """Players who gained XP in the competition, most first."""
+    async with wom_session() as s:
+        data = await wom(s, "GET", f"/competitions/{comp_id}")
+    rows = []
+    for p in data.get("participations", []):
+        gained = (p.get("progress") or {}).get("gained") or 0
+        if gained > 0:
+            rows.append({"rsn": p["player"]["displayName"], "gained": gained,
+                         "start": p["progress"].get("start"), "end": p["progress"].get("end")})
+    return sorted(rows, key=lambda r: (-r["gained"], r["rsn"].lower()))
+
+
+async def delete_competition(comp_id: int, code: str) -> None:
+    async with wom_session() as s:
+        await wom(s, "DELETE", f"/competitions/{comp_id}", {"verificationCode": code}, tries=1)
+
+
+def comp_url(race: dict) -> str:
+    return f"https://wiseoldman.net/competitions/{race['comp_id']}" if race.get("comp_id") else ""
+
+
+def own_results(reads: dict) -> list[dict]:
+    """Fallback when the competition can't be read: the bot's own start and end reads."""
+    rows = []
+    for name, (sxp, _) in reads.get("start", {}).items():
+        end = reads.get("end", {}).get(name)
+        if end and end[0] > sxp:
+            rows.append({"rsn": name, "gained": end[0] - sxp, "start": sxp, "end": end[0]})
+    return sorted(rows, key=lambda r: (-r["gained"], r["rsn"].lower()))
 
 
 class GrindMixin:
@@ -94,43 +185,33 @@ class GrindMixin:
     async def grind_save(self, race: dict | None) -> None:
         await self.store.set(KEY, json.dumps(race) if race else "")
 
-    def grind_hiscores(self) -> Tracker:
-        if not hasattr(self, "_grind_hs"):
-            self._grind_hs = Tracker(self.store)
-        return self._grind_hs
+    async def grind_reads(self) -> dict:
+        raw = await self.store.get(READS_KEY)
+        return json.loads(raw) if raw else {}
 
-    async def grind_read_all(self, race: dict, field: str) -> tuple[int, list[str]]:
-        """Read every player's XP into `field`, two at a time, with one retry round for failures.
-        Returns (how many were read, names the hiscores did not answer for). Unranked players are skipped."""
-        names = [n for n, p in race["players"].items() if p.get(field) is None and not p.get("unranked")]
-        failed: list[str] = []
+    async def grind_save_reads(self, reads: dict) -> None:
+        await self.store.set(READS_KEY, json.dumps(reads))
 
-        async def read(queue: list[str], out: list[str]) -> None:
-            while queue:
-                name = queue.pop()
+    async def grind_update_pass(self, race: dict, names: list[str], field: str) -> list[str]:
+        """Update each player on Wise Old Man, one at a time (rate limit), saving [xp, time] under reads[field].
+        Returns the names that failed. Already read names are skipped, so a restart carries on."""
+        reads = await self.grind_reads()
+        got = reads.setdefault(field, {})
+        failed = []
+        async with wom_session() as s:
+            for i, name in enumerate(n for n in names if n not in got):
                 try:
-                    xp = await self.grind_hiscores().player_xp(name, race["skill"])
-                    if xp is None:
-                        race["players"][name]["unranked"] = True
-                    else:
-                        race["players"][name][field] = xp
-                        race["players"][name]["read_at"] = time.time()
-                except RuntimeError:
-                    out.append(name)
+                    xp = await update_xp(s, name, race["skill"])
+                    if xp is not None:
+                        got[name] = [xp, int(time.time())]
+                except RuntimeError as e:
+                    failed.append(name)
+                    log.info("Grind: update %s failed: %s", name, e)
+                if i % 10 == 9:
+                    await self.grind_save_reads(reads)
                 await asyncio.sleep(PACE)
-
-        queue = list(names)
-        await asyncio.gather(*(read(queue, failed) for _ in range(WORKERS)))
-        if failed:
-            await asyncio.sleep(20)  # usually throttling: wait and try those once more
-            retry, failed = failed, []
-            await asyncio.gather(*(read(retry, failed) for _ in range(WORKERS)))
-        read_ok = sum(1 for p in race["players"].values() if p.get(field) is not None)
-        return read_ok, failed
-
-    async def grind_channel(self, race: dict):
-        cid = race["channel_id"]
-        return self.get_channel(cid) or await self.fetch_channel(cid)
+        await self.grind_save_reads(reads)
+        return failed
 
     async def grind_say(self, race: dict, text: str = "", embed: discord.Embed | None = None, **extra) -> bool:
         """Every public race post goes to the race channel (GRIND_CHANNEL_ID), wherever the command was run.
@@ -143,8 +224,7 @@ class GrindMixin:
             log.exception("Grind: posting in channel %s failed", GRIND_CHANNEL_ID)
             return False
 
-    def grind_results_embed(self, race: dict, failed: list[str]) -> discord.Embed:
-        rows = results(race)
+    def grind_results_embed(self, race: dict, rows: list[dict], note: str = "") -> discord.Embed:
         prizes = [x.strip() for x in race["prizes"].split(",") if x.strip()]
         lines = []
         for i, r in enumerate(rows[:30]):
@@ -154,14 +234,21 @@ class GrindMixin:
         if not lines:
             lines.append("Nobody's XP went up on the hiscores. Did everyone hop worlds?")
         e = discord.Embed(title=f"\U0001F3C6 {race['skill']} XP race: results", color=COLOR,
-                          description="\n".join(lines)[:4096])
-        note = f"{len(rows)} players gained {race['skill']} XP."
-        if failed:
-            note += f" Hiscores didn't answer for: {', '.join(failed)[:150]}. A mod can run /grind finish to read again."
-        e.set_footer(text=note)
+                          description="\n".join(lines)[:4096], url=comp_url(race) or None)
+        e.set_footer(text=(f"{len(rows)} players gained {race['skill']} XP. " + note).strip()[:2048])
         return e
 
     # ---------------------------------------------------------------- the clock
+
+    def grind_job_running(self) -> bool:
+        job = getattr(self, "_grind_job", None)
+        return bool(job and not job.done())
+
+    def grind_run(self, coro) -> None:
+        old = getattr(self, "_grind_job", None)
+        if old and not old.done():
+            old.cancel()
+        self._grind_job = asyncio.create_task(coro)
 
     @tasks.loop(seconds=15)
     async def grind_loop(self) -> None:
@@ -177,29 +264,32 @@ class GrindMixin:
                 await self.grind_say(race, f"\U0001F7E2 **GO! {race['minutes']} minutes of {race['skill']} starts now.** "
                                            f"Ends <t:{race['ends_at']}:t> (<t:{race['ends_at']}:R>). "
                                            "Don't hop or log out until the bot says time's up.")
-                await self.grind_read_start(race)
+                self.grind_run(self.grind_read_start())
             elif race["state"] == "running" and now < race["ends_at"]:
+                if not race.get("start_done") and not self.grind_job_running():
+                    self.grind_run(self.grind_read_start())  # e.g. after a restart
                 await self.grind_warn(race, now)
             elif race["state"] == "running" and now >= race["ends_at"]:
                 race["state"] = "hop_end"
-                race["final_at"] = int(now) + END_HOP
                 await self.grind_save(race)
                 await self.grind_say(race, f"⏰ **Time's up! Stop {race['skill'].lower()} and hop worlds now** "
-                                           f"(or log out) so the hiscores count your XP. Results about <t:{race['final_at']}:R>.")
-            elif race["state"] == "hop_end":
-                await self.grind_watch_hops(race)  # one round of reads; the loop calls it again
-                race = await self.grind_get()
-                if race and race["state"] == "hop_end" and time.time() >= race["final_at"]:
-                    await self.grind_finish(race)
+                                           f"(or log out). Hop within {LATE_AFTER} seconds so your XP counts. "
+                                           "Results follow in a few minutes.")
+            elif race["state"] == "hop_end" and now >= race["ends_at"] + LATE_AFTER:
+                race["state"] = "reading"
+                await self.grind_save(race)
+                self.grind_run(self.grind_finish())
+            elif race["state"] == "reading" and not self.grind_job_running():
+                self.grind_run(self.grind_finish())  # e.g. after a restart
         except Exception:
             log.exception("Grind loop failed")
 
     async def grind_warn(self, race: dict, now: float) -> None:
         """Time warnings while the race runs: halfway, 3 minutes left, 1 minute left."""
         left = race["ends_at"] - now
-        marks = [("half", race["minutes"] * 30, "\u23F3 **Halfway!** {m} minutes left. Keep going, and don't hop yet."),
-                 ("3", 180, "\u23F3 **3 minutes left!** Don't hop yet."),
-                 ("1", 60, "\u26A0\uFE0F **1 minute left!** Get ready to hop worlds when time's up.")]
+        marks = [("half", race["minutes"] * 30, "⏳ **Halfway!** {m} minutes left. Keep going, and don't hop yet."),
+                 ("3", 180, "⏳ **3 minutes left!** Don't hop yet."),
+                 ("1", 60, "⚠️ **1 minute left!** Get ready to hop worlds when time's up.")]
         marks = [m for m in marks if m[1] < race["minutes"] * 60]  # skip warnings longer than the race itself
         due = [m for m in marks if left <= m[1] and m[0] not in race.get("warned", [])]
         if not due:
@@ -213,84 +303,82 @@ class GrindMixin:
     async def _grind_wait(self) -> None:
         await self.wait_until_ready()
 
-    async def grind_read_start(self, race: dict) -> None:
-        """Start points, read during the race. Safe: nobody hops, so the hiscores still show their start XP."""
-        n, failed = await self.grind_read_all(race, "start")
-        fresh = await self.grind_get()
-        if not fresh:
-            return  # cancelled meanwhile
-        for name, p in race["players"].items():
-            fresh["players"][name].update({k: v for k, v in p.items() if k in ("start", "unranked")})
-        await self.grind_save(fresh)
-        log.info("Grind start points: %d read, %d failed", n, len(failed))
-
-    async def grind_watch_hops(self, race: dict) -> None:
-        """After time's up: read everyone and note the first XP that shows a change. A player whose XP was still
-        unchanged when read more than LATE_AFTER seconds after the end hopped late. This only goes to the admin
-        who started the race (DM); the public results are not changed by it."""
-        deadline = race["ends_at"] + LATE_AFTER
-        todo = {n: p for n, p in race["players"].items()
-                if p.get("start") is not None and p.get("first") is None}
-        probe = {"skill": race["skill"], "players": {n: {} for n in todo}}
-        _, _failed = await self.grind_read_all(probe, "now")
-        fresh = await self.grind_get()
-        if not fresh:
+    async def grind_read_start(self) -> None:
+        """Start snapshots, taken during the race. Safe: nobody hops, so the hiscores still show their start XP."""
+        race = await self.grind_get()
+        if not race:
             return
-        for n, got in probe["players"].items():
-            xp, p = got.get("now"), fresh["players"][n]
-            if xp is None or p.get("first") is not None:
-                continue
-            read_at = got.get("read_at", time.time())
-            if xp != p["start"]:
-                p["first"] = xp
-                if (p.get("same_at") or 0) > deadline:
-                    p["late"] = True  # seen unchanged after the deadline, so the hop came late
-            else:
-                p["same_at"] = read_at
-        await self.grind_save(fresh)
+        failed = await self.grind_update_pass(race, race["players"], "start")
+        fresh = await self.grind_get()
+        if fresh and fresh["state"] == "running":
+            fresh["start_done"] = True
+            fresh["start_failed"] = failed
+            await self.grind_save(fresh)
+        log.info("Grind start snapshots done, %d failed", len(failed))
 
-    async def grind_finish(self, race: dict) -> None:
-        """Final read of everyone (public results), then a private late-hop report for the admin who started it."""
-        race["state"] = "reading"
-        await self.grind_save(race)
-        if any(p.get("start") is None and not p.get("unranked") for p in race["players"].values()):
-            await self.grind_read_all(race, "start")  # e.g. a restart cut the start reading short
-        if race.get("ends_at") and time.time() > race["ends_at"]:
-            await self.grind_watch_hops(race)  # last look for first changes
-            fresh = await self.grind_get()
-            if fresh:
-                for n, p in fresh["players"].items():
-                    race["players"][n].update({k: p[k] for k in ("first", "late", "same_at") if k in p})
-        for p in race["players"].values():
-            p.pop("end", None)  # always read fresh results
-        _, failed = await self.grind_read_all(race, "end")
+    async def grind_finish(self, repost: bool = False) -> None:
+        """Final updates, the public results from the competition, then a private late-hop DM for the starter."""
+        race = await self.grind_get()
+        if not race:
+            return
+        if not repost:
+            # Pass 1: everyone, likely racers first.
+            await self.grind_update_pass(race, race["players"], "first")
+            reads = await self.grind_reads()
+            # Pass 2: anyone read before END_HOP with no gain yet gets another chance to have hopped.
+            wait = race["ends_at"] + END_HOP - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            again = [n for n, (xp, at) in reads.get("first", {}).items()
+                     if at < race["ends_at"] + END_HOP and xp <= reads.get("start", {}).get(n, [xp])[0]]
+            await self.grind_update_pass(race, again, "second")
+        reads = await self.grind_reads()
+        reads["end"] = {**reads.get("first", {}), **reads.get("second", {})}
+        await self.grind_save_reads(reads)
+        note = ""
+        rows = None
+        if race.get("comp_id"):
+            try:
+                rows = await competition_gains(race["comp_id"])
+                note = "From Wise Old Man."
+            except Exception as e:
+                log.warning("Grind: competition read failed: %s", e)
+        if rows is None:
+            rows = own_results(reads)
+            note = "Wise Old Man's competition didn't answer, so these are the bot's own reads."
         if not await self.grind_get():
             return  # cancelled meanwhile
         race["state"] = "done"
         await self.grind_save(race)
-        kw = with_banner(self.grind_results_embed(race, failed))
+        kw = with_banner(self.grind_results_embed(race, rows, note))
         await self.grind_say(race, embed=kw.pop("embed"), **kw)
-        await self.grind_report_late(race)
+        if not repost:
+            await self.grind_report_late(race, rows, reads)
 
-    async def grind_report_late(self, race: dict) -> None:
-        """DM the admin who started the race: who hopped late, and who gained more after their first hop."""
+    async def grind_report_late(self, race: dict, rows: list[dict], reads: dict) -> None:
+        """DM the admin who started the race: who hopped late, and who gained more after the first read."""
         if not race.get("starter_id"):
             return
+        deadline = race["ends_at"] + LATE_AFTER
         late, extra = [], []
-        for name, p in race["players"].items():
-            if p.get("start") is None or p.get("end") is None or p["end"] <= p["start"]:
+        for r in rows:
+            start = reads.get("start", {}).get(r["rsn"], [r.get("start")])[0]
+            first = reads.get("first", {}).get(r["rsn"])
+            if start is None or not first:
                 continue
-            total = p["end"] - p["start"]
-            if p.get("late") or (p.get("first") is None and (p.get("same_at") or 0) > race["ends_at"] + LATE_AFTER):
-                late.append(f"\u2022 **{name}**: {total:,} XP (still unchanged {LATE_AFTER}+ s after time's up)")
-            elif p.get("first") is not None and p["end"] > p["first"]:
-                extra.append(f"\u2022 **{name}**: {p['first'] - p['start']:,} XP at first hop, {total:,} XP at the end")
+            if first[0] <= start and first[1] >= deadline:
+                late.append(f"• **{r['rsn']}**: {r['gained']:,} XP (still unchanged "
+                            f"{first[1] - race['ends_at']} s after time's up)")
+            elif start < first[0] < start + r["gained"]:
+                extra.append(f"• **{r['rsn']}**: {first[0] - start:,} XP at the first read, {r['gained']:,} XP in the end")
         lines = ["Only you see this. The public results are unchanged.", ""]
         lines += ["**Hopped late**"] + (late or ["Nobody."]) + [""]
-        lines += ["**Gained more after their first hop**"] + (extra or ["Nobody."])
-        lines += ["", "The hiscores have no timestamps, so \"late\" means the bot read them unchanged after the "
-                  "cutoff and their XP only changed later."]
-        e = discord.Embed(title=f"\u23F1\uFE0F Late hop check: {race['skill']} race", color=0xE67E22,
+        lines += ["**Gained more after the first read**"] + (extra or ["Nobody."])
+        lines += ["", f"\"Late\" means Wise Old Man still read their XP unchanged more than {LATE_AFTER} seconds "
+                  "after time's up, and it only changed later."]
+        if race.get("comp_id"):
+            lines.append(f"Competition: {comp_url(race)}")
+        e = discord.Embed(title=f"⏱️ Late hop check: {race['skill']} race", color=0xE67E22,
                           description="\n".join(lines)[:4096])
         try:
             user = self.get_user(race["starter_id"]) or await self.fetch_user(race["starter_id"])
@@ -333,43 +421,56 @@ async def grind_start(interaction: discord.Interaction, skill: str,
         return
     go_at = int(time.time()) + hop_seconds
     race = {"skill": skill, "minutes": minutes, "prizes": prizes, "state": "hop_start", "go_at": go_at,
-            "channel_id": interaction.channel_id, "starter_id": interaction.user.id, "players": {n: {} for n in names}}
+            "channel_id": interaction.channel_id, "starter_id": interaction.user.id, "players": names}
+    comp_note = ""
+    try:
+        comp = await create_competition(skill, go_at, go_at + minutes * 60 + WOM_WINDOW, names)
+        race.update(comp_id=comp["id"], comp_code=comp["code"])
+    except Exception as e:
+        log.exception("Grind: making the competition failed")
+        comp_note = (f"\nWise Old Man wouldn't make the competition ({e}). The race still runs on the bot's own "
+                     "Wise Old Man updates.")
+    bot.grind_run(asyncio.sleep(0))  # stop anything left from an earlier race
+    await bot.grind_save_reads({})
     await bot.grind_save(race)
+    link = f"\nFollow it live: <{comp_url(race)}>" if race.get("comp_id") else ""
     posted = await bot.grind_say(race,
         f"⛏️ **{skill} XP race: {minutes} minutes!** Prizes: {prizes}\n\n"
         f"\U0001F504 **Hop worlds now** (or log out and back in), then wait. Don't train {skill.lower()} yet.\n"
         f"GO <t:{go_at}:R>.\n\n"
         f"All {len(names)} clan members on Wise Old Man are tracked automatically. "
-        f"Only XP that shows on the official hiscores counts, and they update when you hop or log out.")
+        f"Only XP that shows on the official hiscores counts, and they update when you hop or log out.{link}")
+    slow = "" if WOM_KEY else (" Without a WOM_API_KEY the bot can update 20 players a minute, so the final "
+                               f"updates take about {len(names) * PACE / 60:.0f} minutes.")
     await interaction.followup.send(
-        f"Race started. Everything is posted in <#{GRIND_CHANNEL_ID}>." if posted else
-        f"Race started, but I can't post in <#{GRIND_CHANNEL_ID}>. Give TradingCow Send Messages and Embed Links "
-        "there. The clock and XP reads keep running.", ephemeral=True)
+        (f"Race started. Everything is posted in <#{GRIND_CHANNEL_ID}>." if posted else
+         f"Race started, but I can't post in <#{GRIND_CHANNEL_ID}>. Give TradingCow Send Messages and Embed Links "
+         "there. The clock and XP updates keep running.") + slow + comp_note, ephemeral=True)
 
 
 @grind_group.command(name="status", description="Where the race is: countdown, players read, problems (admins)")
 async def grind_status(interaction: discord.Interaction) -> None:
     if not await _mod_only(interaction):
         return
-    race = await interaction.client.grind_get()
+    bot = interaction.client
+    race = await bot.grind_get()
     if not race:
         await interaction.response.send_message("No race. Start one with /grind start.", ephemeral=True)
         return
-    players = race["players"].values()
-    started = sum(1 for p in players if p.get("start") is not None)
-    unranked = sum(1 for p in players if p.get("unranked"))
+    reads = await bot.grind_reads()
     step = {"hop_start": f"Hop countdown, GO <t:{race.get('go_at', 0)}:R>",
             "running": f"Running, ends <t:{race.get('ends_at', 0)}:R>",
-            "hop_end": f"Time's up, results <t:{race.get('final_at', 0)}:R>",
-            "reading": "Reading the final XP",
+            "hop_end": "Time's up, players are hopping",
+            "reading": "Final Wise Old Man updates",
             "done": "Finished, results posted"}.get(race["state"], race["state"])
+    counts = ", ".join(f"{k} {len(v)}" for k, v in reads.items() if k != "end") or "none yet"
+    comp = f"\nCompetition: <{comp_url(race)}>" if race.get("comp_id") else "\nNo Wise Old Man competition (bot reads only)."
     await interaction.response.send_message(
         f"**{race['skill']} race, {race['minutes']} min.** {step}.\n"
-        f"{len(race['players'])} clan members, start XP read for {started}, {unranked} unranked in {race['skill']}.",
-        ephemeral=True)
+        f"{len(race['players'])} clan members. Updates done: {counts}.{comp}", ephemeral=True)
 
 
-@grind_group.command(name="finish", description="End the race now and post the results (mods)")
+@grind_group.command(name="finish", description="End the race now, or post the results again (mods)")
 async def grind_finish_cmd(interaction: discord.Interaction) -> None:
     if not await _mod_only(interaction):
         return
@@ -378,16 +479,34 @@ async def grind_finish_cmd(interaction: discord.Interaction) -> None:
     if not race or race["state"] == "hop_start":
         await interaction.response.send_message("No race to finish.", ephemeral=True)
         return
-    await interaction.response.send_message("Reading everyone's XP. Results in about two minutes.", ephemeral=True)
-    await bot.grind_finish(race)
+    if race["state"] == "done":
+        await interaction.response.send_message("Posting the results again with Wise Old Man's latest numbers.",
+                                                ephemeral=True)
+        await bot.grind_finish(repost=True)
+        return
+    if race["state"] in ("running", "hop_end"):
+        race["ends_at"] = min(race.get("ends_at", time.time()), int(time.time()))
+    race["state"] = "reading"
+    await bot.grind_save(race)
+    bot.grind_run(bot.grind_finish())
+    await interaction.response.send_message("Updating everyone on Wise Old Man. Results follow when that's done.",
+                                            ephemeral=True)
 
 
 @grind_group.command(name="cancel", description="Cancel the race without results (mods)")
 async def grind_cancel(interaction: discord.Interaction) -> None:
     if not await _mod_only(interaction):
         return
-    await interaction.client.grind_save(None)
+    bot = interaction.client
+    race = await bot.grind_get()
+    bot.grind_run(asyncio.sleep(0))
+    await bot.grind_save(None)
     await interaction.response.send_message("Race cancelled.", ephemeral=True)
+    if race and race.get("comp_id") and race.get("comp_code"):
+        try:
+            await delete_competition(race["comp_id"], race["comp_code"])
+        except Exception as e:
+            log.info("Grind: deleting the competition failed: %s", e)
 
 
 # ---------------------------------------------------------------- banner
@@ -448,46 +567,35 @@ async def _dm_list(user: discord.abc.User, title: str, lines: list[str]) -> None
 
 
 async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: bool = False) -> None:
-    """A private race: same clan list and hiscores reads as the real one, but every message is a DM."""
+    """A private race from what Wise Old Man has stored. It updates nobody, so it can't use up the
+    rate limit a real race needs. Every message is a DM."""
     try:
         activity = await group_activity()
-        names = list(activity)
-        race = {"skill": skill, "players": {n: {} for n in names}}
-        await user.send(embed=_card(f"\U0001F9EA Test race: {skill}",
-                                    f"{len(names)} clan members from Wise Old Man.\n"
-                                    "Reading everyone's current XP from the hiscores (about 90 seconds)."))
-        n, failed = await bot.grind_read_all(race, "start")
-        rows = sorted(((p["start"], name) for name, p in race["players"].items() if p.get("start") is not None),
-                      reverse=True)
-        unranked = sum(1 for p in race["players"].values() if p.get("unranked"))
-        # Show the 40 members Wise Old Man saw active most recently; everyone is still tracked.
-        recent = sorted((nm for nm in names if race["players"][nm].get("start") is not None),
-                        key=lambda nm: activity[nm], reverse=True)[:RECENT_SHOWN]
-        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered. "
+        start = await group_xp(skill)
+        recent = sorted(start, key=lambda nm: activity.get(nm, ""), reverse=True)[:RECENT_SHOWN]
+        lines = [f"{len(activity)} clan members on Wise Old Man, {len(start)} with {skill} XP stored. "
                  f"Showing the {len(recent)} most recently active (everyone is tracked).", ""]
         for i, nm in enumerate(recent):
-            seen = activity[nm]
-            when = f" \u00b7 active <t:{int(datetime.fromisoformat(seen.replace('Z', '+00:00')).timestamp())}:R>" if seen else ""
-            lines.append(f"`{i + 1:>2}.` {nm}: {race['players'][nm]['start']:,}{when}")
-        if failed:
-            lines.append("\nNot answered: " + ", ".join(failed))
+            seen = activity.get(nm)
+            when = f" · active <t:{unix(seen)}:R>" if seen else ""
+            lines.append(f"`{i + 1:>2}.` {nm}: {start[nm]:,}{when}")
         if not fake:
             ends = int(time.time()) + minutes * 60
-            lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Hop worlds before then if you want your own XP to show.")
+            lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Only gains that reach Wise Old Man by then show "
+                         "(for example from the RuneLite plugin, or an update on wiseoldman.net).")
         await _dm_list(user, f"Current {skill} XP", lines)
         if fake:
-            picked = random.sample([n for _, n in rows], min(20, len(rows)))
-            for name in picked:  # pretend these 20 trained during the race
-                race["players"][name]["end"] = race["players"][name]["start"] + random.randint(2_000, 60_000)
-            for name, p in race["players"].items():
-                if p.get("start") is not None and "end" not in p:
-                    p["end"] = p["start"]
+            end = dict(start)
+            for name in random.sample(list(start), min(20, len(start))):  # pretend these 20 trained
+                end[name] += random.randint(2_000, 60_000)
             title = f"\U0001F9EA Test results: made-up gains for 20 random players ({skill})"
         else:
             await asyncio.sleep(max(0, ends - time.time()))
-            _, failed = await bot.grind_read_all(race, "end")
+            end = await group_xp(skill)
             title = f"\U0001F9EA Test results ({skill}, {minutes} min)"
-        e = bot.grind_results_embed({**race, "prizes": "3M, 2M, 1M"}, failed)
+        rows = sorted(({"rsn": n, "gained": end[n] - start[n]} for n in start if end.get(n, 0) > start[n]),
+                      key=lambda r: (-r["gained"], r["rsn"].lower()))
+        e = bot.grind_results_embed({"skill": skill, "prizes": "3M, 2M, 1M"}, rows)
         e.title = title
         await user.send(**with_banner(e))
     except asyncio.CancelledError:
