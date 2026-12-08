@@ -36,6 +36,7 @@ from .sotw_tracker import Tracker
 log = logging.getLogger("tradingcow.grind")
 
 KEY = "grind:race"
+GRIND_CHANNEL_ID = int(os.getenv("GRIND_CHANNEL_ID", "1560197183670853682"))  # all public race posts go here
 COLOR = 0x2E8B57
 START_HOP = int(os.getenv("GRIND_START_HOP_SECONDS", "120"))  # time to hop before GO
 END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # how long the bot watches for hops after time's up
@@ -132,19 +133,15 @@ class GrindMixin:
         return self.get_channel(cid) or await self.fetch_channel(cid)
 
     async def grind_say(self, race: dict, text: str = "", embed: discord.Embed | None = None, **extra) -> bool:
-        """Post in the race channel; if the bot can't post there, in the events channel. Never raises, so a
-        missing permission can't stop the race clock or the XP reads."""
-        from .events import EVENTS_CHANNEL_ID
-        for cid in (race["channel_id"], EVENTS_CHANNEL_ID):
-            try:
-                ch = self.get_channel(cid) or await self.fetch_channel(cid)
-                await ch.send(text or None, embed=embed, allowed_mentions=discord.AllowedMentions.none(), **extra)
-                if cid != race["channel_id"]:
-                    log.warning("Grind: can't post in channel %s, posted in the events channel instead", race["channel_id"])
-                return True
-            except Exception:
-                log.warning("Grind: posting in channel %s failed", cid, exc_info=True)
-        return False
+        """Every public race post goes to the race channel (GRIND_CHANNEL_ID), wherever the command was run.
+        Never raises, so a missing permission can't stop the race clock or the XP reads."""
+        try:
+            ch = self.get_channel(GRIND_CHANNEL_ID) or await self.fetch_channel(GRIND_CHANNEL_ID)
+            await ch.send(text or None, embed=embed, allowed_mentions=discord.AllowedMentions.none(), **extra)
+            return True
+        except Exception:
+            log.exception("Grind: posting in channel %s failed", GRIND_CHANNEL_ID)
+            return False
 
     def grind_results_embed(self, race: dict, failed: list[str]) -> discord.Embed:
         rows = results(race)
@@ -328,7 +325,7 @@ async def grind_start(interaction: discord.Interaction, skill: str,
     if old and old["state"] != "done":
         await interaction.response.send_message("A race is already going. Use /grind cancel first.", ephemeral=True)
         return
-    await interaction.response.defer(thinking=True)
+    await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         names = await group_members()
     except Exception as e:
@@ -338,13 +335,16 @@ async def grind_start(interaction: discord.Interaction, skill: str,
     race = {"skill": skill, "minutes": minutes, "prizes": prizes, "state": "hop_start", "go_at": go_at,
             "channel_id": interaction.channel_id, "starter_id": interaction.user.id, "players": {n: {} for n in names}}
     await bot.grind_save(race)
-    await interaction.followup.send(
+    posted = await bot.grind_say(race,
         f"⛏️ **{skill} XP race: {minutes} minutes!** Prizes: {prizes}\n\n"
         f"\U0001F504 **Hop worlds now** (or log out and back in), then wait. Don't train {skill.lower()} yet.\n"
         f"GO <t:{go_at}:R>.\n\n"
         f"All {len(names)} clan members on Wise Old Man are tracked automatically. "
-        f"Only XP that shows on the official hiscores counts, and they update when you hop or log out.",
-        allowed_mentions=discord.AllowedMentions.none())
+        f"Only XP that shows on the official hiscores counts, and they update when you hop or log out.")
+    await interaction.followup.send(
+        f"Race started. Everything is posted in <#{GRIND_CHANNEL_ID}>." if posted else
+        f"Race started, but I can't post in <#{GRIND_CHANNEL_ID}>. Give TradingCow Send Messages and Embed Links "
+        "there. The clock and XP reads keep running.", ephemeral=True)
 
 
 @grind_group.command(name="status", description="Where the race is: countdown, players read, problems (admins)")
