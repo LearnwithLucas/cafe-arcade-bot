@@ -288,6 +288,85 @@ async def grind_cancel(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Race cancelled.", ephemeral=True)
 
 
+# ---------------------------------------------------------------- private test run
+
+TESTER_IDS = {1141661962929975326} | {int(x) for x in os.getenv("GRIND_TESTER_IDS", "").replace(",", " ").split()
+                                      if x.isdigit()}
+
+
+def _chunks(lines: list[str], size: int = 1900) -> list[str]:
+    out, cur = [], ""
+    for line in lines:
+        if len(cur) + len(line) + 1 > size:
+            out.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur:
+        out.append(cur)
+    return out
+
+
+async def _dm(user: discord.abc.User, lines: list[str]) -> None:
+    for part in _chunks(lines):
+        await user.send(part)
+
+
+async def run_test(bot, user: discord.abc.User, skill: str, minutes: int) -> None:
+    """A private race: same clan list and hiscores reads as the real one, but every message is a DM."""
+    try:
+        names = await group_members()
+        race = {"skill": skill, "players": {n: {} for n in names}}
+        await user.send(f"\U0001F9EA Test race: {skill}, {minutes} min, {len(names)} clan members. Reading start XP now "
+                        "(about 90 seconds). Nothing is posted in the server.")
+        n, failed = await bot.grind_read_all(race, "start")
+        rows = sorted(((p["start"], name) for name, p in race["players"].items() if p.get("start") is not None),
+                      reverse=True)
+        unranked = sum(1 for p in race["players"].values() if p.get("unranked"))
+        lines = [f"**Current {skill} XP** ({n} read, {unranked} unranked, {len(failed)} not answered):"]
+        lines += [f"`{i + 1:>3}.` {name}: {xp:,}" for i, (xp, name) in enumerate(rows)]
+        if failed:
+            lines.append("Not answered: " + ", ".join(failed))
+        ends = int(time.time()) + minutes * 60
+        lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Hop worlds before then if you want your own XP to show.")
+        await _dm(user, lines)
+        await asyncio.sleep(max(0, ends - time.time()))
+        _, failed = await bot.grind_read_all(race, "end")
+        e = bot.grind_results_embed({**race, "prizes": "3M, 2M, 1M"}, failed)
+        e.title = f"\U0001F9EA Test results ({skill}, {minutes} min)"
+        await user.send(embed=e)
+    except asyncio.CancelledError:
+        raise
+    except Exception as ex:
+        log.exception("Grind test failed")
+        try:
+            await user.send(f"Test race failed: {ex}")
+        except discord.HTTPException:
+            pass
+
+
+@grind_group.command(name="test", description="Private test race: XP and results only in your DMs (testers)")
+@app_commands.describe(skill="Skill to test", minutes="How long the test runs")
+@app_commands.choices(skill=[app_commands.Choice(name=s, value=s) for s in SKILLS])
+async def grind_test(interaction: discord.Interaction, skill: str,
+                     minutes: app_commands.Range[int, 1, 60] = 20) -> None:
+    if interaction.user.id not in TESTER_IDS:
+        await interaction.response.send_message("Only the tester can run this.", ephemeral=True)
+        return
+    bot = interaction.client
+    old = getattr(bot, "_grind_test", None)
+    if old and not old.done():
+        old.cancel()
+    try:
+        await interaction.user.send("Starting a test race. Results come here.")
+    except discord.HTTPException:
+        await interaction.response.send_message("I can't DM you. Allow DMs from server members, then try again.",
+                                                ephemeral=True)
+        return
+    bot._grind_test = asyncio.create_task(run_test(bot, interaction.user, skill, minutes))
+    await interaction.response.send_message("Test started. Check your DMs (a new test stops the previous one).",
+                                            ephemeral=True)
+
+
 def setup_grind(bot) -> None:
     bot.tree.add_command(grind_group)
     bot.grind_loop.start()
