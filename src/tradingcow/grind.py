@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 
 import aiohttp
@@ -311,7 +312,7 @@ async def _dm(user: discord.abc.User, lines: list[str]) -> None:
         await user.send(part)
 
 
-async def run_test(bot, user: discord.abc.User, skill: str, minutes: int) -> None:
+async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: bool = False) -> None:
     """A private race: same clan list and hiscores reads as the real one, but every message is a DM."""
     try:
         names = await group_members()
@@ -326,6 +327,18 @@ async def run_test(bot, user: discord.abc.User, skill: str, minutes: int) -> Non
         lines += [f"`{i + 1:>3}.` {name}: {xp:,}" for i, (xp, name) in enumerate(rows)]
         if failed:
             lines.append("Not answered: " + ", ".join(failed))
+        if fake:
+            await _dm(user, lines)
+            picked = random.sample([n for _, n in rows], min(20, len(rows)))
+            for name in picked:  # pretend these 20 mined during the race
+                race["players"][name]["end"] = race["players"][name]["start"] + random.randint(2_000, 60_000)
+            for name, p in race["players"].items():
+                if p.get("start") is not None and "end" not in p:
+                    p["end"] = p["start"]
+            e = bot.grind_results_embed({**race, "prizes": "3M, 2M, 1M"}, failed)
+            e.title = f"\U0001F9EA Test results with made-up gains for 20 random players ({skill})"
+            await user.send(embed=e)
+            return
         ends = int(time.time()) + minutes * 60
         lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Hop worlds before then if you want your own XP to show.")
         await _dm(user, lines)
@@ -345,10 +358,11 @@ async def run_test(bot, user: discord.abc.User, skill: str, minutes: int) -> Non
 
 
 @grind_group.command(name="test", description="Private test race: XP and results only in your DMs (testers)")
-@app_commands.describe(skill="Skill to test", minutes="How long the test runs")
+@app_commands.describe(skill="Skill to test", minutes="How long the test runs (ignored when fake is on)",
+                       fake="On (default): give 20 random players made-up XP and show results right away")
 @app_commands.choices(skill=[app_commands.Choice(name=s, value=s) for s in SKILLS])
 async def grind_test(interaction: discord.Interaction, skill: str,
-                     minutes: app_commands.Range[int, 1, 60] = 20) -> None:
+                     minutes: app_commands.Range[int, 1, 60] = 20, fake: bool = True) -> None:
     if interaction.user.id not in TESTER_IDS:
         await interaction.response.send_message("Only the tester can run this.", ephemeral=True)
         return
@@ -362,7 +376,7 @@ async def grind_test(interaction: discord.Interaction, skill: str,
         await interaction.response.send_message("I can't DM you. Allow DMs from server members, then try again.",
                                                 ephemeral=True)
         return
-    bot._grind_test = asyncio.create_task(run_test(bot, interaction.user, skill, minutes))
+    bot._grind_test = asyncio.create_task(run_test(bot, interaction.user, skill, minutes, fake))
     await interaction.response.send_message("Test started. Check your DMs (a new test stops the previous one).",
                                             ephemeral=True)
 
