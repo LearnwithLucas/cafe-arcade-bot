@@ -20,8 +20,8 @@ log = logging.getLogger("tradingcow.events")
 
 TZ = ZoneInfo("Europe/Amsterdam")
 ASSETS = Path(__file__).with_name("assets")
-# Default: the clan's general channel (same as the quest competition used). Override with an env var.
-EVENTS_CHANNEL_ID = int(os.getenv("TC_EVENTS_CHANNEL_ID", "1552970635247095939"))
+# Default: the clan's events channel (it held the Skill of the Week board). Override with an env var.
+EVENTS_CHANNEL_ID = int(os.getenv("TC_EVENTS_CHANNEL_ID", "1560197183670853682"))
 
 
 @dataclass(frozen=True)
@@ -52,13 +52,24 @@ The elves have been working hard in Santa's workshop, but now it's time to see w
 \U0001F384 "No time for Christmas cookies, elves! Every XP counts, and Santa doesn't reward slackers!" \U0001F385
 @everyone"""
 
+DAY2_SOON_TEXT = """\u23F0 **Elf's 20-Minute Grind starts in 30 minutes!** \U0001F384
+
+\U0001F4CD Clan Hall \u2013 World 317 at 23:30. A random skill, 20 minutes, most XP wins 3M, 2M or 1M. \U0001F3C6
+@everyone"""
+
 EVENTS: list[ClanEvent] = [
     ClanEvent(
         key="xmas2026:day2",
-        post_at=os.getenv("TC_EVENT_DAY2_POST_AT", "2026-12-08 20:00"),
+        post_at=os.getenv("TC_EVENT_DAY2_POST_AT", "2026-12-08 14:00"),  # posts as soon as the bot is up
         starts_at="2026-12-08 23:30",
         text=DAY2_TEXT,
         image="12-days-of-christmas.jpg",
+    ),
+    ClanEvent(
+        key="xmas2026:day2:soon",
+        post_at="2026-12-08 23:00",
+        starts_at="2026-12-08 23:30",
+        text=DAY2_SOON_TEXT,
     ),
 ]
 
