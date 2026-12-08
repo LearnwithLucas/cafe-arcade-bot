@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import discord
 from discord.ext import tasks
 
+from src.db.repo.economy_repo import GUILD_EN, GUILD_NL
+
 log = logging.getLogger("jobs.daily_challenge")
 
 TZ_NAME = "Europe/Amsterdam"
@@ -23,6 +25,8 @@ KV_EN_CHALLENGE_DATE = "daily_challenge_en_last_date"
 KV_NL_CHALLENGE_DATE = "daily_challenge_nl_last_date"
 
 BEANS_CHALLENGE = 15   # beans awarded for completing the daily challenge
+MIN_WORDS = 3          # a reply needs at least this many words to count
+KV_CLAIM_PREFIX = "daily_challenge_claim:"   # + discord user id -> challenge date claimed
 
 
 # =======================================================
@@ -225,7 +229,11 @@ def _get_tz() -> ZoneInfo:
 
 
 def _pick(pool: list, date_str: str) -> tuple[str, str, str]:
-    idx = hash(date_str) % len(pool)
+    """
+    Same challenge for the same date, every time (hash() changes per process).
+    Walks through the pool in order, so nothing repeats until all were used.
+    """
+    idx = dt.date.fromisoformat(date_str).toordinal() % len(pool)
     return pool[idx]
 
 
@@ -266,9 +274,12 @@ class DailyChallengeJob:
         repo,
         en_guild_id: int,
         nl_guild_id: int | None = None,
+        economy=None,
     ) -> None:
         self._bot: discord.Client | None = None
         self._repo = repo
+        self._economy = economy
+        self._claim_locks: dict[int, asyncio.Lock] = {}
         self._en_guild_id = en_guild_id
         self._nl_guild_id = nl_guild_id
         self._tz = _get_tz()
@@ -299,7 +310,9 @@ class DailyChallengeJob:
     @tasks.loop(minutes=1)
     async def _tick(self) -> None:
         now = self._now()
-        if not (now.hour == POST_HOUR and now.minute == POST_MINUTE):
+        # Post at 10:00 or any time later that day if it has not gone out yet,
+        # so a restart or deploy around 10:00 no longer skips the day.
+        if (now.hour, now.minute) < (POST_HOUR, POST_MINUTE):
             return
 
         date_str = now.date().isoformat()
@@ -307,50 +320,118 @@ class DailyChallengeJob:
         # English
         last_en = await self._repo.kv_get(self._en_guild_id, KV_EN_CHALLENGE_DATE)
         if last_en != date_str:
-            await self._post_english(date_str)
-            await self._repo.kv_set(self._en_guild_id, KV_EN_CHALLENGE_DATE, date_str)
+            if await self._post_english(date_str):
+                await self._repo.kv_set(self._en_guild_id, KV_EN_CHALLENGE_DATE, date_str)
 
         # Dutch
         if self._nl_guild_id:
             last_nl = await self._repo.kv_get(self._nl_guild_id, KV_NL_CHALLENGE_DATE)
             if last_nl != date_str:
-                await self._post_dutch(date_str)
-                await self._repo.kv_set(self._nl_guild_id, KV_NL_CHALLENGE_DATE, date_str)
+                if await self._post_dutch(date_str):
+                    await self._repo.kv_set(self._nl_guild_id, KV_NL_CHALLENGE_DATE, date_str)
 
     @_tick.before_loop
     async def _before(self) -> None:
         await self._bot.wait_until_ready()
 
-    async def _post_english(self, date_str: str) -> None:
+    async def _post_english(self, date_str: str) -> bool:
         ch = await self._get_channel(EN_CHALLENGE_CHANNEL_ID)
         if not ch:
-            return
+            return False
         title, description, prompt = _pick(EN_CHALLENGES, date_str)
         embed = _build_en_embed(title, description, prompt, date_str)
         try:
             await ch.send(embed=embed)
             log.info("DailyChallenge: posted EN challenge for %s", date_str)
+            return True
         except Exception:
             log.exception("DailyChallenge: failed to post EN challenge")
+            return False
 
-    async def _post_dutch(self, date_str: str) -> None:
+    async def _post_dutch(self, date_str: str) -> bool:
         ch = await self._get_channel(NL_CHALLENGE_CHANNEL_ID)
         if not ch:
-            return
+            return False
         title, description, prompt = _pick(NL_CHALLENGES, date_str)
         embed = _build_nl_embed(title, description, prompt, date_str)
         try:
             await ch.send(embed=embed)
             log.info("DailyChallenge: posted NL challenge for %s", date_str)
+            return True
         except Exception:
             log.exception("DailyChallenge: failed to post NL challenge")
+            return False
 
     async def post_en_now(self) -> None:
         """Manual trigger — admin command."""
         date_str = self._now().date().isoformat()
-        await self._post_english(date_str)
+        if await self._post_english(date_str):
+            await self._repo.kv_set(self._en_guild_id, KV_EN_CHALLENGE_DATE, date_str)
 
     async def post_nl_now(self) -> None:
         """Manual trigger — admin command."""
         date_str = self._now().date().isoformat()
-        await self._post_dutch(date_str)
+        if await self._post_dutch(date_str):
+            if self._nl_guild_id:
+                await self._repo.kv_set(self._nl_guild_id, KV_NL_CHALLENGE_DATE, date_str)
+
+    # -------------------------------------------------------
+    # Rewards: first real reply to the current challenge pays
+    # -------------------------------------------------------
+
+    async def handle_discord_message(self, message: discord.Message) -> bool:
+        """
+        Pays BEANS_CHALLENGE once per member per challenge, for their first
+        reply of at least MIN_WORDS words in the challenge channel. The
+        challenge "date" is the last one posted, so a reply the next morning
+        before 10:00 still counts for yesterday's challenge.
+
+        Returns True when the message was in a challenge channel.
+        """
+        channel_id = getattr(message.channel, "id", None)
+        if channel_id == EN_CHALLENGE_CHANNEL_ID:
+            scope, kv_date, guild = self._en_guild_id, KV_EN_CHALLENGE_DATE, GUILD_EN
+            thanks = f"Challenge complete! +{BEANS_CHALLENGE} beans"
+        elif channel_id == NL_CHALLENGE_CHANNEL_ID and self._nl_guild_id:
+            scope, kv_date, guild = self._nl_guild_id, KV_NL_CHALLENGE_DATE, GUILD_NL
+            thanks = f"Uitdaging voltooid! +{BEANS_CHALLENGE} bonen"
+        else:
+            return False
+
+        if message.author.bot or self._economy is None:
+            return True
+        if len((message.content or "").split()) < MIN_WORDS:
+            return True
+
+        uid = int(message.author.id)
+        lock = self._claim_locks.setdefault(uid, asyncio.Lock())
+        async with lock:
+            challenge_date = await self._repo.kv_get(scope, kv_date)
+            if not challenge_date:
+                return True
+            claim_key = f"{KV_CLAIM_PREFIX}{uid}"
+            if await self._repo.kv_get(scope, claim_key) == challenge_date:
+                return True
+
+            try:
+                await self._economy.award_beans_discord(
+                    user_id=uid,
+                    amount=BEANS_CHALLENGE,
+                    reason="Daily challenge",
+                    game_key="daily_challenge",
+                    display_name=getattr(message.author, "display_name", None),
+                    metadata=challenge_date,
+                    guild_id=guild,
+                )
+            except Exception:
+                log.exception("DailyChallenge: bean award failed uid=%s", uid)
+                return True
+            await self._repo.kv_set(scope, claim_key, challenge_date)
+
+        try:
+            await message.add_reaction("✅")
+            await message.reply(thanks, mention_author=False, delete_after=15)
+        except Exception:
+            pass
+        log.info("DailyChallenge: paid %s beans to %s for %s", BEANS_CHALLENGE, uid, challenge_date)
+        return True

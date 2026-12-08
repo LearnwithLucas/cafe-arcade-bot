@@ -277,7 +277,7 @@ class CafeCommands(app_commands.Group):
             await interaction.response.send_message("Service not available.", ephemeral=True)
             return
 
-        allowed, remaining = cooldowns.try_acquire(
+        allowed, remaining = await cooldowns.try_acquire_persistent(
             action=f"cafe.daily.{guild_id}",
             user_id=interaction.user.id,
             location_id=f"{guild_id}:{interaction.user.id}",
@@ -321,7 +321,7 @@ class CafeCommands(app_commands.Group):
             await interaction.response.send_message("Service not available.", ephemeral=True)
             return
 
-        allowed, remaining = cooldowns.try_acquire(
+        allowed, remaining = await cooldowns.try_acquire_persistent(
             action=f"cafe.work.{guild_id}",
             user_id=interaction.user.id,
             location_id=f"{guild_id}:{interaction.user.id}",
@@ -356,6 +356,13 @@ class CafeCommands(app_commands.Group):
                 description=f"<@{interaction.user.id}> earned **{amount} beans**.\n👛 New balance: **{new_balance}** beans.",
             )
         await interaction.response.send_message(embed=embed, ephemeral=False)
+
+
+
+def _is_mod(interaction: discord.Interaction) -> bool:
+    """Mods: anyone who can manage messages (or is an admin) in this server."""
+    perms = getattr(interaction.user, "guild_permissions", None)
+    return bool(perms and (perms.manage_messages or perms.administrator))
 
 
 # =====================
@@ -413,11 +420,17 @@ class GamesCommands(app_commands.Group):
         )
         await interaction.followup.send(("💡 " if ok else "❌ ") + msg, ephemeral=True)
 
-    @app_commands.command(name="wordle_restart", description="Restart Wordle in this channel")
+    @app_commands.command(name="wordle_restart", description="Restart Wordle in this channel (mods)")
     async def wordle_restart(self, interaction: discord.Interaction) -> None:
         wordle = self.services.get("wordle")
         if not wordle:
             await interaction.response.send_message("Wordle is not available.", ephemeral=True)
+            return
+        if not _is_mod(interaction):
+            await interaction.response.send_message(
+                "Only mods can restart the shared Wordle puzzle.",
+                ephemeral=True,
+            )
             return
         await wordle.restart_in_channel(channel_id=interaction.channel_id)
         await interaction.response.send_message("🔁 Wordle restarted.", ephemeral=False)
@@ -533,11 +546,17 @@ class GamesCommands(app_commands.Group):
         )
         await interaction.followup.send(("💡 " if ok else "❌ ") + msg, ephemeral=True)
 
-    @app_commands.command(name="wordle_nl_restart", description="Herstart Woordle in dit kanaal")
+    @app_commands.command(name="wordle_nl_restart", description="Herstart Woordle in dit kanaal (mods)")
     async def wordle_nl_restart(self, interaction: discord.Interaction) -> None:
         wordle_nl = self.services.get("wordle_nl")
         if not wordle_nl:
             await interaction.response.send_message("Woordle NL is niet beschikbaar.", ephemeral=True)
+            return
+        if not _is_mod(interaction):
+            await interaction.response.send_message(
+                "Alleen mods kunnen de gedeelde Woordle herstarten.",
+                ephemeral=True,
+            )
             return
         await wordle_nl.restart_in_channel(channel_id=interaction.channel_id)
         await interaction.response.send_message("🔁 Woordle herstart.", ephemeral=False)

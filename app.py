@@ -197,6 +197,8 @@ async def main() -> None:
     )
 
     cooldowns = Cooldowns()
+    # /daily and /work cooldowns live in SQLite so a deploy does not reset them.
+    cooldowns.attach_store(users_repo)
 
     # --- English shop service ---
     shop_service = ShopService(
@@ -445,6 +447,7 @@ async def main() -> None:
         repo=users_repo,
         en_guild_id=settings.discord_guild_id,
         nl_guild_id=settings.dutch_guild_id,
+        economy=economy_service,
     )
     services["daily_challenge"] = daily_challenge
 
