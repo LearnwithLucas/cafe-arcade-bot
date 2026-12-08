@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import time
+from datetime import datetime
 
 from pathlib import Path
 
@@ -67,13 +68,18 @@ def results(race: dict) -> list[dict]:
 
 async def group_members(group_id: int = GROUP_ID) -> list[str]:
     """Display names of everyone in the clan's Wise Old Man group."""
+    return list(await group_activity(group_id))
+
+
+async def group_activity(group_id: int = GROUP_ID) -> dict[str, str]:
+    """Every member's display name with when Wise Old Man last saw their XP change (ISO time, "" if never)."""
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
                                      timeout=aiohttp.ClientTimeout(total=30)) as s:
         async with s.get(f"{WOM_API}/groups/{group_id}") as r:
             data = await r.json(content_type=None)
             if r.status != 200:
                 raise RuntimeError(f"Wise Old Man {r.status}")
-    return [m["player"]["displayName"] for m in data.get("memberships", [])]
+    return {m["player"]["displayName"]: m["player"].get("lastChangedAt") or "" for m in data.get("memberships", [])}
 
 
 class GrindMixin:
@@ -295,12 +301,13 @@ async def grind_cancel(interaction: discord.Interaction) -> None:
 # ---------------------------------------------------------------- banner
 
 ASSETS = Path(__file__).with_name("assets")
+BANNER_URL = "https://learnwithlucas.com/wp-content/uploads/2026/12/Festive-Elves-Glowing-20-Minute-Countdown.jpg"
 BANNER_NAMES = ("grind_banner.png", "grind_banner.jpg", "grind_banner.jpeg", "grind_banner.gif")
 
 
 def with_banner(embed: discord.Embed) -> dict:
     """Send kwargs that put the race banner under the embed: GRIND_BANNER_URL, or assets/grind_banner.* if present."""
-    url = os.getenv("GRIND_BANNER_URL", "").strip()
+    url = os.getenv("GRIND_BANNER_URL", BANNER_URL).strip()
     if url:
         embed.set_image(url=url)
         return {"embed": embed}
@@ -317,6 +324,7 @@ def with_banner(embed: discord.Embed) -> dict:
 TESTER_IDS = {1141661962929975326} | {int(x) for x in os.getenv("GRIND_TESTER_IDS", "").replace(",", " ").split()
                                       if x.isdigit()}
 TEST_COLOR = 0x5865F2
+RECENT_SHOWN = 40
 
 
 def can_test(interaction: discord.Interaction) -> bool:
@@ -350,7 +358,8 @@ async def _dm_list(user: discord.abc.User, title: str, lines: list[str]) -> None
 async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: bool = False) -> None:
     """A private race: same clan list and hiscores reads as the real one, but every message is a DM."""
     try:
-        names = await group_members()
+        activity = await group_activity()
+        names = list(activity)
         race = {"skill": skill, "players": {n: {} for n in names}}
         await user.send(embed=_card(f"\U0001F9EA Test race: {skill}",
                                     f"{len(names)} clan members from Wise Old Man.\n"
@@ -359,8 +368,15 @@ async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: 
         rows = sorted(((p["start"], name) for name, p in race["players"].items() if p.get("start") is not None),
                       reverse=True)
         unranked = sum(1 for p in race["players"].values() if p.get("unranked"))
-        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered", ""]
-        lines += [f"`{i + 1:>3}.` {name}: {xp:,}" for i, (xp, name) in enumerate(rows)]
+        # Show the 40 members Wise Old Man saw active most recently; everyone is still tracked.
+        recent = sorted((nm for nm in names if race["players"][nm].get("start") is not None),
+                        key=lambda nm: activity[nm], reverse=True)[:RECENT_SHOWN]
+        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered. "
+                 f"Showing the {len(recent)} most recently active (everyone is tracked).", ""]
+        for i, nm in enumerate(recent):
+            seen = activity[nm]
+            when = f" \u00b7 active <t:{int(datetime.fromisoformat(seen.replace('Z', '+00:00')).timestamp())}:R>" if seen else ""
+            lines.append(f"`{i + 1:>2}.` {nm}: {race['players'][nm]['start']:,}{when}")
         if failed:
             lines.append("\nNot answered: " + ", ".join(failed))
         if not fake:
