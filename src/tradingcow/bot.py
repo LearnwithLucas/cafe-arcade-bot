@@ -22,6 +22,7 @@ from .quest_comp import QuestCompMixin
 from .sotw import SotwMixin
 from .quiz import setup_quiz
 from .events import EventsMixin, setup_events
+from .grind import GrindMixin, setup_grind
 from .bingo import setup_bingo
 from .store import Store
 from .wiki import Wiki
@@ -109,7 +110,7 @@ def parse_gp(text: str) -> int | None:
     return int(float(m.group(1)) * mult)
 
 
-class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
+class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bot):
     def __init__(self, db_path: Path, guild_ids: list[int], alert_channel_id: int | None, dump_min_drop: float) -> None:
         intents = discord.Intents.default()
         # Nothing needs these since /randomburn was removed. TC_PRESENCE_INTENT=1 turns them back on
@@ -146,6 +147,7 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
             await self.qc_archive_setup()  # archived after the November 2026 competition; set QC_ENABLED=1 to revive
         setup_quiz(self)  # /osrsquiz
         setup_events(self)  # scheduled clan event announcements (events.py)
+        setup_grind(self)  # /grind: XP race for clan events (grind.py)
         if os.getenv("BINGO_ENABLED", "0") == "1":  # bingo is parked; the test channel is used for SOTW now
             await setup_bingo(self)  # /bingo_submit, /bingo_settings
         if os.getenv("SOTW_ENABLED", "0") == "1":
@@ -170,11 +172,13 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
 
     async def close(self) -> None:
         for loop in (self.price_loop, self.hour_loop, self.dump_loop, self.board_loop, self.guide_loop, self.qc_loop, self.sotw_loop, self.sotw_snap_loop,
-                     self.events_loop):
+                     self.events_loop, self.grind_loop):
             loop.cancel()
         if self.backfill_task:
             self.backfill_task.cancel()
         await self.wiki.close()
+        if hasattr(self, "_grind_hs"):
+            await self._grind_hs.close()
         if hasattr(self, "wom"):  # only exists while Skill of the Week is on
             await self.wom.close()
             await self.sotw_tracker.close()
@@ -787,6 +791,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
+        "/grind start, finish, cancel: XP race for the whole clan (mods)\n"
         "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
