@@ -37,9 +37,10 @@ START_HOP = int(os.getenv("GRIND_START_HOP_SECONDS", "120"))  # time to hop befo
 END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # time to hop before the final read
 WORKERS = 2      # parallel hiscores lookups
 PACE = 1.0       # seconds each worker waits between lookups (about 90 seconds for 170 players)
-SKILLS = ["Mining", "Woodcutting", "Fishing", "Thieving", "Agility", "Hunter", "Cooking", "Firemaking",
-          "Smithing", "Crafting", "Fletching", "Runecraft", "Herblore", "Farming", "Construction", "Prayer",
-          "Magic", "Ranged", "Attack", "Strength", "Defence", "Hitpoints", "Slayer"]
+# The admin picks the skill when running /grind start; no default, so nothing gives it away beforehand.
+SKILLS = sorted(["Mining", "Woodcutting", "Fishing", "Thieving", "Agility", "Hunter", "Cooking", "Firemaking",
+                 "Smithing", "Crafting", "Fletching", "Runecraft", "Herblore", "Farming", "Construction", "Prayer",
+                 "Magic", "Ranged", "Attack", "Strength", "Defence", "Hitpoints", "Slayer"])
 MEDALS = ["\U0001F947", "\U0001F948", "\U0001F949"]
 
 
@@ -212,10 +213,10 @@ async def _mod_only(interaction: discord.Interaction) -> bool:
 
 
 @grind_group.command(name="start", description="Start an XP race for the whole clan (mods)")
-@app_commands.describe(skill="Skill to race in", minutes="How long the race runs", prizes="Prizes, comma separated",
+@app_commands.describe(skill="Skill to race in (kept secret until you run this)", minutes="How long the race runs", prizes="Prizes, comma separated",
                        hop_seconds="Seconds everyone gets to hop worlds before GO")
 @app_commands.choices(skill=[app_commands.Choice(name=s, value=s) for s in SKILLS])
-async def grind_start(interaction: discord.Interaction, skill: str = "Mining",
+async def grind_start(interaction: discord.Interaction, skill: str,
                       minutes: app_commands.Range[int, 1, 180] = 20, prizes: str = "3M, 2M, 1M",
                       hop_seconds: app_commands.Range[int, 30, 600] = START_HOP) -> None:
     if not await _mod_only(interaction):
