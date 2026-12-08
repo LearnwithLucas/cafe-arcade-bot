@@ -42,6 +42,18 @@ async def setup(bot: discord.Client) -> None:
         )
 
         # -----------------------------
+        # Daily challenge replies (pays the challenge beans)
+        # -----------------------------
+        try:
+            daily_challenge = services.get("daily_challenge")
+            if daily_challenge and hasattr(daily_challenge, "handle_discord_message"):
+                consumed = await daily_challenge.handle_discord_message(message)
+                if consumed:
+                    return
+        except Exception:
+            logger.exception("Error in daily_challenge.handle_discord_message")
+
+        # -----------------------------
         # GeoGuessr (chat-consuming games)
         # Prefer explicit calls so we can short-circuit (only one game should consume a message).
         # -----------------------------

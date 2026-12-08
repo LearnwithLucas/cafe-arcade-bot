@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from dataclasses import dataclass
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -46,6 +51,15 @@ class Cooldowns:
         # NOTE: This dict itself is NOT persistent, but the values are restart-safe.
         # Later we can wire these values to SQLite without changing the API.
         self._last_epoch: dict[tuple[str, str, str], int] = {}
+
+        # Optional key/value store (UsersRepository: kv_get / kv_set) that makes
+        # try_acquire_persistent() survive restarts and deploys.
+        self._store: Any = None
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def attach_store(self, store: Any) -> None:
+        """Back persistent cooldowns with a kv store (kv_get / kv_set)."""
+        self._store = store
 
     # =========================================================
     # In-memory (monotonic) cooldowns — existing behavior
@@ -197,3 +211,60 @@ class Cooldowns:
         Read the current cached epoch timestamp for a key (for debugging or persistence).
         """
         return self._last_epoch.get((str(action), str(user_id), str(location_id)))
+
+    # =========================================================
+    # Restart-safe cooldowns stored in SQLite (app_kv)
+    # =========================================================
+
+    KV_SCOPE = "cooldowns"
+
+    async def try_acquire_persistent(
+        self,
+        action: str,
+        user_id: int | str,
+        location_id: int | str,
+        cooldown_seconds: int,
+        now_epoch: int | None = None,
+    ) -> tuple[bool, int]:
+        """
+        Like try_acquire(), but the last-use time is stored in the kv store, so
+        a restart or deploy does not reset it. Falls back to the in-memory
+        epoch cache when no store is attached or the store fails.
+
+        Returns:
+          (allowed, retry_after_seconds_int)
+        """
+        action_s, user_s, loc_s = str(action), str(user_id), str(location_id)
+        if self._store is None:
+            return self.try_acquire_epoch(action_s, user_s, loc_s, int(cooldown_seconds), now_epoch)
+
+        kv_key = f"{action_s}:{user_s}:{loc_s}"
+        lock = self._locks.setdefault(kv_key, asyncio.Lock())
+        async with lock:
+            now = int(now_epoch if now_epoch is not None else self._now_epoch())
+            try:
+                raw = await self._store.kv_get(self.KV_SCOPE, kv_key)
+            except Exception:
+                logger.exception("Cooldowns: kv_get failed; using in-memory cooldown")
+                return self.try_acquire_epoch(action_s, user_s, loc_s, int(cooldown_seconds), now_epoch)
+
+            last: int | None = None
+            if raw is not None:
+                try:
+                    last = int(raw)
+                except ValueError:
+                    last = None
+            # Also respect the in-memory value, in case an earlier kv write failed.
+            mem = self._last_epoch.get((action_s, user_s, loc_s))
+            if mem is not None and (last is None or mem > last):
+                last = mem
+
+            if last is not None and now - last < int(cooldown_seconds):
+                return False, int(cooldown_seconds) - (now - last)
+
+            self._last_epoch[(action_s, user_s, loc_s)] = now
+            try:
+                await self._store.kv_set(self.KV_SCOPE, kv_key, str(now))
+            except Exception:
+                logger.exception("Cooldowns: kv_set failed; cooldown kept in memory only")
+            return True, 0
