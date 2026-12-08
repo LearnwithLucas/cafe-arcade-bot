@@ -131,9 +131,20 @@ class GrindMixin:
         cid = race["channel_id"]
         return self.get_channel(cid) or await self.fetch_channel(cid)
 
-    async def grind_say(self, race: dict, text: str = "", embed: discord.Embed | None = None) -> None:
-        ch = await self.grind_channel(race)
-        await ch.send(text or None, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    async def grind_say(self, race: dict, text: str = "", embed: discord.Embed | None = None, **extra) -> bool:
+        """Post in the race channel; if the bot can't post there, in the events channel. Never raises, so a
+        missing permission can't stop the race clock or the XP reads."""
+        from .events import EVENTS_CHANNEL_ID
+        for cid in (race["channel_id"], EVENTS_CHANNEL_ID):
+            try:
+                ch = self.get_channel(cid) or await self.fetch_channel(cid)
+                await ch.send(text or None, embed=embed, allowed_mentions=discord.AllowedMentions.none(), **extra)
+                if cid != race["channel_id"]:
+                    log.warning("Grind: can't post in channel %s, posted in the events channel instead", race["channel_id"])
+                return True
+            except Exception:
+                log.warning("Grind: posting in channel %s failed", cid, exc_info=True)
+        return False
 
     def grind_results_embed(self, race: dict, failed: list[str]) -> discord.Embed:
         rows = results(race)
@@ -260,8 +271,8 @@ class GrindMixin:
             return  # cancelled meanwhile
         race["state"] = "done"
         await self.grind_save(race)
-        ch = await self.grind_channel(race)
-        await ch.send(allowed_mentions=discord.AllowedMentions.none(), **with_banner(self.grind_results_embed(race, failed)))
+        kw = with_banner(self.grind_results_embed(race, failed))
+        await self.grind_say(race, embed=kw.pop("embed"), **kw)
         await self.grind_report_late(race)
 
     async def grind_report_late(self, race: dict) -> None:
