@@ -21,7 +21,7 @@ from . import market
 from .quest_comp import QuestCompMixin
 from .sotw import SotwMixin
 from .quiz import setup_quiz
-from .burns import remember_user, setup_burns
+from .events import EventsMixin, setup_events
 from .bingo import setup_bingo
 from .store import Store
 from .wiki import Wiki
@@ -109,10 +109,12 @@ def parse_gp(text: str) -> int | None:
     return int(float(m.group(1)) * mult)
 
 
-class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
+class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
     def __init__(self, db_path: Path, guild_ids: list[int], alert_channel_id: int | None, dump_min_drop: float) -> None:
         intents = discord.Intents.default()
-        if os.getenv("TC_PRESENCE_INTENT", "1") == "1":  # only after switching both on in the Developer Portal
+        # Nothing needs these since /randomburn was removed. TC_PRESENCE_INTENT=1 turns them back on
+        # (only after switching both on in the Developer Portal).
+        if os.getenv("TC_PRESENCE_INTENT", "0") == "1":
             intents.members = True
             intents.presences = True
         super().__init__(command_prefix="!tc-unused ", intents=intents, help_command=None)
@@ -143,10 +145,13 @@ class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
         else:
             await self.qc_archive_setup()  # archived after the November 2026 competition; set QC_ENABLED=1 to revive
         setup_quiz(self)  # /osrsquiz
-        setup_burns(self)  # /randomburn, /noburn
+        setup_events(self)  # scheduled clan event announcements (events.py)
         if os.getenv("BINGO_ENABLED", "0") == "1":  # bingo is parked; the test channel is used for SOTW now
             await setup_bingo(self)  # /bingo_submit, /bingo_settings
-        await self.sotw_setup()  # Skill of the Week from Wise Old Man: /sotw_settings and its loop
+        if os.getenv("SOTW_ENABLED", "0") == "1":
+            await self.sotw_setup()  # Skill of the Week from Wise Old Man: /sotw_settings and its loops
+        else:
+            await self.sotw_off_setup()  # paused; set SOTW_ENABLED=1 to bring it back
         if self.guild_ids:
             for gid in self.guild_ids:
                 g = discord.Object(id=gid)
@@ -164,23 +169,17 @@ class TradingCow(QuestCompMixin, SotwMixin, commands.Bot):
         self.backfill_task = asyncio.create_task(self.backfill())
 
     async def close(self) -> None:
-        for loop in (self.price_loop, self.hour_loop, self.dump_loop, self.board_loop, self.guide_loop, self.qc_loop, self.sotw_loop, self.sotw_snap_loop):
+        for loop in (self.price_loop, self.hour_loop, self.dump_loop, self.board_loop, self.guide_loop, self.qc_loop, self.sotw_loop, self.sotw_snap_loop,
+                     self.events_loop):
             loop.cancel()
         if self.backfill_task:
             self.backfill_task.cancel()
         await self.wiki.close()
-        await self.wom.close()
-        await self.sotw_tracker.close()
+        if hasattr(self, "wom"):  # only exists while Skill of the Week is on
+            await self.wom.close()
+            await self.sotw_tracker.close()
         await self.store.close()
         await super().close()
-
-    async def on_interaction(self, interaction: discord.Interaction) -> None:
-        # Everyone who uses TradingCow joins the /randomburn pool (unless they opt out with /noburn).
-        if interaction.user and not interaction.user.bot:
-            try:
-                await remember_user(self.store, interaction.user.id)
-            except Exception:
-                pass
 
     async def on_ready(self) -> None:
         log.info("TradingCow logged in as %s", self.user)
@@ -788,9 +787,8 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
-        "/randomburn: roast a random clan member \u00b7 /noburn: opt out\n"
         "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
-        "/sotw_settings: Skill of the Week board, competition and admins (admins)\n\n"
+        "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
     await interaction.response.send_message(embed=e, ephemeral=True)
 
