@@ -22,6 +22,8 @@ import os
 import random
 import time
 
+from pathlib import Path
+
 import aiohttp
 import discord
 from discord import app_commands
@@ -198,7 +200,8 @@ class GrindMixin:
             return  # cancelled meanwhile
         race["state"] = "done"
         await self.grind_save(race)
-        await self.grind_say(race, embed=self.grind_results_embed(race, failed))
+        ch = await self.grind_channel(race)
+        await ch.send(allowed_mentions=discord.AllowedMentions.none(), **with_banner(self.grind_results_embed(race, failed)))
 
 
 # -------------------------------------------------------------------- commands
@@ -289,13 +292,38 @@ async def grind_cancel(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Race cancelled.", ephemeral=True)
 
 
+# ---------------------------------------------------------------- banner
+
+ASSETS = Path(__file__).with_name("assets")
+BANNER_NAMES = ("grind_banner.png", "grind_banner.jpg", "grind_banner.jpeg", "grind_banner.gif")
+
+
+def with_banner(embed: discord.Embed) -> dict:
+    """Send kwargs that put the race banner under the embed: GRIND_BANNER_URL, or assets/grind_banner.* if present."""
+    url = os.getenv("GRIND_BANNER_URL", "").strip()
+    if url:
+        embed.set_image(url=url)
+        return {"embed": embed}
+    for name in BANNER_NAMES:
+        path = ASSETS / name
+        if path.exists():
+            embed.set_image(url=f"attachment://{name}")
+            return {"embed": embed, "file": discord.File(path, filename=name)}
+    return {"embed": embed}
+
+
 # ---------------------------------------------------------------- private test run
 
 TESTER_IDS = {1141661962929975326} | {int(x) for x in os.getenv("GRIND_TESTER_IDS", "").replace(",", " ").split()
                                       if x.isdigit()}
+TEST_COLOR = 0x5865F2
 
 
-def _chunks(lines: list[str], size: int = 1900) -> list[str]:
+def can_test(interaction: discord.Interaction) -> bool:
+    return interaction.user.id in TESTER_IDS or is_mod(interaction)
+
+
+def _chunks(lines: list[str], size: int = 3900) -> list[str]:
     out, cur = [], ""
     for line in lines:
         if len(cur) + len(line) + 1 > size:
@@ -307,9 +335,16 @@ def _chunks(lines: list[str], size: int = 1900) -> list[str]:
     return out
 
 
-async def _dm(user: discord.abc.User, lines: list[str]) -> None:
-    for part in _chunks(lines):
-        await user.send(part)
+def _card(title: str, text: str) -> discord.Embed:
+    e = discord.Embed(title=title, description=text, color=TEST_COLOR)
+    e.set_footer(text="Test only. Nothing is posted in the server.")
+    return e
+
+
+async def _dm_list(user: discord.abc.User, title: str, lines: list[str]) -> None:
+    parts = _chunks(lines)
+    for i, part in enumerate(parts):
+        await user.send(embed=_card(title if i == 0 else f"{title} ({i + 1}/{len(parts)})", part))
 
 
 async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: bool = False) -> None:
@@ -317,67 +352,70 @@ async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: 
     try:
         names = await group_members()
         race = {"skill": skill, "players": {n: {} for n in names}}
-        await user.send(f"\U0001F9EA Test race: {skill}, {minutes} min, {len(names)} clan members. Reading start XP now "
-                        "(about 90 seconds). Nothing is posted in the server.")
+        await user.send(embed=_card(f"\U0001F9EA Test race: {skill}",
+                                    f"{len(names)} clan members from Wise Old Man.\n"
+                                    "Reading everyone's current XP from the hiscores (about 90 seconds)."))
         n, failed = await bot.grind_read_all(race, "start")
         rows = sorted(((p["start"], name) for name, p in race["players"].items() if p.get("start") is not None),
                       reverse=True)
         unranked = sum(1 for p in race["players"].values() if p.get("unranked"))
-        lines = [f"**Current {skill} XP** ({n} read, {unranked} unranked, {len(failed)} not answered):"]
+        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered", ""]
         lines += [f"`{i + 1:>3}.` {name}: {xp:,}" for i, (xp, name) in enumerate(rows)]
         if failed:
-            lines.append("Not answered: " + ", ".join(failed))
+            lines.append("\nNot answered: " + ", ".join(failed))
+        if not fake:
+            ends = int(time.time()) + minutes * 60
+            lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Hop worlds before then if you want your own XP to show.")
+        await _dm_list(user, f"Current {skill} XP", lines)
         if fake:
-            await _dm(user, lines)
             picked = random.sample([n for _, n in rows], min(20, len(rows)))
-            for name in picked:  # pretend these 20 mined during the race
+            for name in picked:  # pretend these 20 trained during the race
                 race["players"][name]["end"] = race["players"][name]["start"] + random.randint(2_000, 60_000)
             for name, p in race["players"].items():
                 if p.get("start") is not None and "end" not in p:
                     p["end"] = p["start"]
-            e = bot.grind_results_embed({**race, "prizes": "3M, 2M, 1M"}, failed)
-            e.title = f"\U0001F9EA Test results with made-up gains for 20 random players ({skill})"
-            await user.send(embed=e)
-            return
-        ends = int(time.time()) + minutes * 60
-        lines.append(f"\nTest ends <t:{ends}:t> (<t:{ends}:R>). Hop worlds before then if you want your own XP to show.")
-        await _dm(user, lines)
-        await asyncio.sleep(max(0, ends - time.time()))
-        _, failed = await bot.grind_read_all(race, "end")
+            title = f"\U0001F9EA Test results: made-up gains for 20 random players ({skill})"
+        else:
+            await asyncio.sleep(max(0, ends - time.time()))
+            _, failed = await bot.grind_read_all(race, "end")
+            title = f"\U0001F9EA Test results ({skill}, {minutes} min)"
         e = bot.grind_results_embed({**race, "prizes": "3M, 2M, 1M"}, failed)
-        e.title = f"\U0001F9EA Test results ({skill}, {minutes} min)"
-        await user.send(embed=e)
+        e.title = title
+        await user.send(**with_banner(e))
     except asyncio.CancelledError:
         raise
     except Exception as ex:
         log.exception("Grind test failed")
         try:
-            await user.send(f"Test race failed: {ex}")
+            await user.send(embed=_card("Test race failed", str(ex)[:1000]))
         except discord.HTTPException:
             pass
 
 
-@grind_group.command(name="test", description="Private test race: XP and results only in your DMs (testers)")
+@grind_group.command(name="test", description="Private test race: XP and results only in your DMs (admins)")
 @app_commands.describe(skill="Skill to test", minutes="How long the test runs (ignored when fake is on)",
                        fake="On (default): give 20 random players made-up XP and show results right away")
 @app_commands.choices(skill=[app_commands.Choice(name=s, value=s) for s in SKILLS])
 async def grind_test(interaction: discord.Interaction, skill: str,
                      minutes: app_commands.Range[int, 1, 60] = 20, fake: bool = True) -> None:
-    if interaction.user.id not in TESTER_IDS:
-        await interaction.response.send_message("Only the tester can run this.", ephemeral=True)
+    if not can_test(interaction):
+        await interaction.response.send_message("Only clan admins can run this.", ephemeral=True)
         return
     bot = interaction.client
-    old = getattr(bot, "_grind_test", None)
+    tests = getattr(bot, "_grind_tests", None)
+    if tests is None:
+        tests = bot._grind_tests = {}
+    old = tests.get(interaction.user.id)
     if old and not old.done():
-        old.cancel()
+        old.cancel()  # each admin has one test at a time
     try:
-        await interaction.user.send("Starting a test race. Results come here.")
+        await interaction.user.send(embed=_card("\U0001F9EA Starting a test race", "Everything for this test comes here."))
     except discord.HTTPException:
         await interaction.response.send_message("I can't DM you. Allow DMs from server members, then try again.",
                                                 ephemeral=True)
         return
-    bot._grind_test = asyncio.create_task(run_test(bot, interaction.user, skill, minutes, fake))
-    await interaction.response.send_message("Test started. Check your DMs (a new test stops the previous one).",
+    tests[interaction.user.id] = asyncio.create_task(run_test(bot, interaction.user, skill, minutes, fake))
+    await interaction.response.send_message("Test started. Check your DMs (a new test stops your previous one).",
                                             ephemeral=True)
 
 
