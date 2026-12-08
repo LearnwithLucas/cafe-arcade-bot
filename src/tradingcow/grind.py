@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import time
+from datetime import datetime
 
 from pathlib import Path
 
@@ -37,7 +38,8 @@ log = logging.getLogger("tradingcow.grind")
 KEY = "grind:race"
 COLOR = 0x2E8B57
 START_HOP = int(os.getenv("GRIND_START_HOP_SECONDS", "120"))  # time to hop before GO
-END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # time to hop before the final read
+END_HOP = int(os.getenv("GRIND_END_HOP_SECONDS", "180"))      # how long the bot watches for hops after time's up
+LATE_AFTER = int(os.getenv("GRIND_LATE_SECONDS", "60"))        # hops seen only after this are reported to the admin
 WORKERS = 2      # parallel hiscores lookups
 PACE = 1.0       # seconds each worker waits between lookups (about 90 seconds for 170 players)
 # The admin picks the skill when running /grind start; no default, so nothing gives it away beforehand.
@@ -67,13 +69,18 @@ def results(race: dict) -> list[dict]:
 
 async def group_members(group_id: int = GROUP_ID) -> list[str]:
     """Display names of everyone in the clan's Wise Old Man group."""
+    return list(await group_activity(group_id))
+
+
+async def group_activity(group_id: int = GROUP_ID) -> dict[str, str]:
+    """Every member's display name with when Wise Old Man last saw their XP change (ISO time, "" if never)."""
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
                                      timeout=aiohttp.ClientTimeout(total=30)) as s:
         async with s.get(f"{WOM_API}/groups/{group_id}") as r:
             data = await r.json(content_type=None)
             if r.status != 200:
                 raise RuntimeError(f"Wise Old Man {r.status}")
-    return [m["player"]["displayName"] for m in data.get("memberships", [])]
+    return {m["player"]["displayName"]: m["player"].get("lastChangedAt") or "" for m in data.get("memberships", [])}
 
 
 class GrindMixin:
@@ -106,6 +113,7 @@ class GrindMixin:
                         race["players"][name]["unranked"] = True
                     else:
                         race["players"][name][field] = xp
+                        race["players"][name]["read_at"] = time.time()
                 except RuntimeError:
                     out.append(name)
                 await asyncio.sleep(PACE)
@@ -167,9 +175,12 @@ class GrindMixin:
                 race["final_at"] = int(now) + END_HOP
                 await self.grind_save(race)
                 await self.grind_say(race, f"⏰ **Time's up! Stop {race['skill'].lower()} and hop worlds now** "
-                                           f"(or log out) so the hiscores count your XP. Results <t:{race['final_at']}:R>.")
-            elif race["state"] == "hop_end" and now >= race["final_at"]:
-                await self.grind_finish(race)
+                                           f"(or log out) so the hiscores count your XP. Results about <t:{race['final_at']}:R>.")
+            elif race["state"] == "hop_end":
+                await self.grind_watch_hops(race)  # one round of reads; the loop calls it again
+                race = await self.grind_get()
+                if race and race["state"] == "hop_end" and time.time() >= race["final_at"]:
+                    await self.grind_finish(race)
         except Exception:
             log.exception("Grind loop failed")
 
@@ -188,11 +199,43 @@ class GrindMixin:
         await self.grind_save(fresh)
         log.info("Grind start points: %d read, %d failed", n, len(failed))
 
+    async def grind_watch_hops(self, race: dict) -> None:
+        """After time's up: read everyone and note the first XP that shows a change. A player whose XP was still
+        unchanged when read more than LATE_AFTER seconds after the end hopped late. This only goes to the admin
+        who started the race (DM); the public results are not changed by it."""
+        deadline = race["ends_at"] + LATE_AFTER
+        todo = {n: p for n, p in race["players"].items()
+                if p.get("start") is not None and p.get("first") is None}
+        probe = {"skill": race["skill"], "players": {n: {} for n in todo}}
+        _, _failed = await self.grind_read_all(probe, "now")
+        fresh = await self.grind_get()
+        if not fresh:
+            return
+        for n, got in probe["players"].items():
+            xp, p = got.get("now"), fresh["players"][n]
+            if xp is None or p.get("first") is not None:
+                continue
+            read_at = got.get("read_at", time.time())
+            if xp != p["start"]:
+                p["first"] = xp
+                if (p.get("same_at") or 0) > deadline:
+                    p["late"] = True  # seen unchanged after the deadline, so the hop came late
+            else:
+                p["same_at"] = read_at
+        await self.grind_save(fresh)
+
     async def grind_finish(self, race: dict) -> None:
+        """Final read of everyone (public results), then a private late-hop report for the admin who started it."""
         race["state"] = "reading"
         await self.grind_save(race)
         if any(p.get("start") is None and not p.get("unranked") for p in race["players"].values()):
             await self.grind_read_all(race, "start")  # e.g. a restart cut the start reading short
+        if race.get("ends_at") and time.time() > race["ends_at"]:
+            await self.grind_watch_hops(race)  # last look for first changes
+            fresh = await self.grind_get()
+            if fresh:
+                for n, p in fresh["players"].items():
+                    race["players"][n].update({k: p[k] for k in ("first", "late", "same_at") if k in p})
         for p in race["players"].values():
             p.pop("end", None)  # always read fresh results
         _, failed = await self.grind_read_all(race, "end")
@@ -202,6 +245,33 @@ class GrindMixin:
         await self.grind_save(race)
         ch = await self.grind_channel(race)
         await ch.send(allowed_mentions=discord.AllowedMentions.none(), **with_banner(self.grind_results_embed(race, failed)))
+        await self.grind_report_late(race)
+
+    async def grind_report_late(self, race: dict) -> None:
+        """DM the admin who started the race: who hopped late, and who gained more after their first hop."""
+        if not race.get("starter_id"):
+            return
+        late, extra = [], []
+        for name, p in race["players"].items():
+            if p.get("start") is None or p.get("end") is None or p["end"] <= p["start"]:
+                continue
+            total = p["end"] - p["start"]
+            if p.get("late") or (p.get("first") is None and (p.get("same_at") or 0) > race["ends_at"] + LATE_AFTER):
+                late.append(f"\u2022 **{name}**: {total:,} XP (still unchanged {LATE_AFTER}+ s after time's up)")
+            elif p.get("first") is not None and p["end"] > p["first"]:
+                extra.append(f"\u2022 **{name}**: {p['first'] - p['start']:,} XP at first hop, {total:,} XP at the end")
+        lines = ["Only you see this. The public results are unchanged.", ""]
+        lines += ["**Hopped late**"] + (late or ["Nobody."]) + [""]
+        lines += ["**Gained more after their first hop**"] + (extra or ["Nobody."])
+        lines += ["", "The hiscores have no timestamps, so \"late\" means the bot read them unchanged after the "
+                  "cutoff and their XP only changed later."]
+        e = discord.Embed(title=f"\u23F1\uFE0F Late hop check: {race['skill']} race", color=0xE67E22,
+                          description="\n".join(lines)[:4096])
+        try:
+            user = self.get_user(race["starter_id"]) or await self.fetch_user(race["starter_id"])
+            await user.send(embed=e)
+        except discord.HTTPException:
+            log.warning("Could not DM the late hop check to %s", race["starter_id"])
 
 
 # -------------------------------------------------------------------- commands
@@ -238,7 +308,7 @@ async def grind_start(interaction: discord.Interaction, skill: str,
         return
     go_at = int(time.time()) + hop_seconds
     race = {"skill": skill, "minutes": minutes, "prizes": prizes, "state": "hop_start", "go_at": go_at,
-            "channel_id": interaction.channel_id, "players": {n: {} for n in names}}
+            "channel_id": interaction.channel_id, "starter_id": interaction.user.id, "players": {n: {} for n in names}}
     await bot.grind_save(race)
     await interaction.followup.send(
         f"⛏️ **{skill} XP race: {minutes} minutes!** Prizes: {prizes}\n\n"
@@ -295,12 +365,13 @@ async def grind_cancel(interaction: discord.Interaction) -> None:
 # ---------------------------------------------------------------- banner
 
 ASSETS = Path(__file__).with_name("assets")
+BANNER_URL = "https://learnwithlucas.com/wp-content/uploads/2026/12/Festive-Elves-Glowing-20-Minute-Countdown.jpg"
 BANNER_NAMES = ("grind_banner.png", "grind_banner.jpg", "grind_banner.jpeg", "grind_banner.gif")
 
 
 def with_banner(embed: discord.Embed) -> dict:
     """Send kwargs that put the race banner under the embed: GRIND_BANNER_URL, or assets/grind_banner.* if present."""
-    url = os.getenv("GRIND_BANNER_URL", "").strip()
+    url = os.getenv("GRIND_BANNER_URL", BANNER_URL).strip()
     if url:
         embed.set_image(url=url)
         return {"embed": embed}
@@ -317,6 +388,7 @@ def with_banner(embed: discord.Embed) -> dict:
 TESTER_IDS = {1141661962929975326} | {int(x) for x in os.getenv("GRIND_TESTER_IDS", "").replace(",", " ").split()
                                       if x.isdigit()}
 TEST_COLOR = 0x5865F2
+RECENT_SHOWN = 40
 
 
 def can_test(interaction: discord.Interaction) -> bool:
@@ -350,7 +422,8 @@ async def _dm_list(user: discord.abc.User, title: str, lines: list[str]) -> None
 async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: bool = False) -> None:
     """A private race: same clan list and hiscores reads as the real one, but every message is a DM."""
     try:
-        names = await group_members()
+        activity = await group_activity()
+        names = list(activity)
         race = {"skill": skill, "players": {n: {} for n in names}}
         await user.send(embed=_card(f"\U0001F9EA Test race: {skill}",
                                     f"{len(names)} clan members from Wise Old Man.\n"
@@ -359,8 +432,15 @@ async def run_test(bot, user: discord.abc.User, skill: str, minutes: int, fake: 
         rows = sorted(((p["start"], name) for name, p in race["players"].items() if p.get("start") is not None),
                       reverse=True)
         unranked = sum(1 for p in race["players"].values() if p.get("unranked"))
-        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered", ""]
-        lines += [f"`{i + 1:>3}.` {name}: {xp:,}" for i, (xp, name) in enumerate(rows)]
+        # Show the 40 members Wise Old Man saw active most recently; everyone is still tracked.
+        recent = sorted((nm for nm in names if race["players"][nm].get("start") is not None),
+                        key=lambda nm: activity[nm], reverse=True)[:RECENT_SHOWN]
+        lines = [f"**{n}** read \u00b7 **{unranked}** unranked \u00b7 **{len(failed)}** not answered. "
+                 f"Showing the {len(recent)} most recently active (everyone is tracked).", ""]
+        for i, nm in enumerate(recent):
+            seen = activity[nm]
+            when = f" \u00b7 active <t:{int(datetime.fromisoformat(seen.replace('Z', '+00:00')).timestamp())}:R>" if seen else ""
+            lines.append(f"`{i + 1:>2}.` {nm}: {race['players'][nm]['start']:,}{when}")
         if failed:
             lines.append("\nNot answered: " + ", ".join(failed))
         if not fake:
