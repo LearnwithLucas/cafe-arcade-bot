@@ -51,7 +51,7 @@ def _count_revealed(revealed: list[str | None]) -> int:
 
 class DutchUnscrambleGame:
     """
-    Dutch Unscramble — identical logic to UnscrambleGame but uses words_nl.txt
+    Dutch Unscramble — identical logic to UnscrambleGame but uses the Dutch word list (OpenTaal)
     and awards beans to guild_id='nl'.
     """
 

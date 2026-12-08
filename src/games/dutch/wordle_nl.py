@@ -72,7 +72,7 @@ class _PlayerProgress:
 
 class DutchWordleGame:
     """
-    Dutch Wordle — identical logic to WordleGame but uses words_nl.txt
+    Dutch Wordle — identical logic to WordleGame but uses the Dutch word list (OpenTaal)
     and awards beans to guild_id='nl'.
     """
 

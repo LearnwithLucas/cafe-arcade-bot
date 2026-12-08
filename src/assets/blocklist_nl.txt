@@ -1,0 +1,25 @@
+# Scheldwoorden en haattermen. Deze worden nooit geaccepteerd als gok en
+# nooit gekozen als antwoord, in geen enkel Nederlands spel. Eén woord per regel.
+flikker
+flikkers
+kankerlijer
+kankerlijers
+kutmarokkaan
+kutmarokkanen
+mongool
+mongolen
+mongooltje
+neger
+negers
+negerin
+nikker
+nikkers
+poepchinees
+poepchinezen
+spleetoog
+spleetogen
+tyfuslijer
+zwartjoekel
+zwartjoekels
+mof
+moffen

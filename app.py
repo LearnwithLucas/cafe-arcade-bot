@@ -71,9 +71,15 @@ from src.tracker.bot import run_tracker
 from src.tradingcow.bot import run_tradingcow
 
 # ---- Assets ----
+# Big lists: every word that counts as a valid guess.
 WORDS_TXT_PATH = Path("src/assets/words_en.txt")
-WORDS_NL_TXT_PATH = Path("src/assets/words_nl.txt")
 WORDS_NL_COMPLEET_PATH = Path("src/assets/words_nl_compleet.txt")
+# Curated lists: common words the games pick puzzles from.
+ANSWERS_EN_PATH = Path("src/assets/answers_en.txt")
+ANSWERS_NL_PATH = Path("src/assets/answers_nl.txt")
+# Slurs: never a valid guess, never an answer.
+BLOCKLIST_EN_PATH = Path("src/assets/blocklist_en.txt")
+BLOCKLIST_NL_PATH = Path("src/assets/blocklist_nl.txt")
 
 async def main() -> None:
     settings = Settings.load()
@@ -84,14 +90,20 @@ async def main() -> None:
     await db.connect()
     await run_migrations(db)
 
-    # --- Load word list ---
-    wordlist = WordList.load_from_txt(WORDS_TXT_PATH)
+    # --- Load English word list ---
+    wordlist = WordList.load_from_txt(
+        WORDS_TXT_PATH,
+        answers_path=ANSWERS_EN_PATH,
+        blocklist_path=BLOCKLIST_EN_PATH,
+    )
 
-    # --- Load Dutch word list ---
-    wordlist_nl = WordList.load_from_txt(WORDS_NL_TXT_PATH)
-
-    # --- Load Dutch complete word list (for Woordketting) ---
-    wordlist_nl_compleet = WordList.load_from_txt(WORDS_NL_COMPLEET_PATH)
+    # --- Load Dutch word list (OpenTaal; capitalised entries are proper nouns) ---
+    wordlist_nl = WordList.load_from_txt(
+        WORDS_NL_COMPLEET_PATH,
+        answers_path=ANSWERS_NL_PATH,
+        blocklist_path=BLOCKLIST_NL_PATH,
+        skip_capitalized=True,
+    )
 
     # --- Repositories ---
     users_repo = UsersRepository(db)
@@ -302,7 +314,7 @@ async def main() -> None:
         economy=economy_service,
         rewards=rewards,
         cooldowns=cooldowns,
-        wordlist=wordlist_nl_compleet,
+        wordlist=wordlist_nl,
         allowed_channel_ids={DUTCH_WORD_CHAIN_CHANNEL_ID},
         leaderboard_publisher=dutch_leaderboard_publisher,
     )

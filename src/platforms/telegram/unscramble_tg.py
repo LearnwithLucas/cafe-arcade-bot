@@ -44,6 +44,11 @@ class TelegramUnscrambleGame:
         self._wordlist = wordlist
 
     def _pick_word(self) -> str:
+        if hasattr(self._wordlist, "random_word"):
+            try:
+                return str(self._wordlist.random_word(min_len=MIN_LEN, max_len=MAX_LEN)).lower()
+            except Exception:
+                pass
         for attr in ("words", "_words", "word_set"):
             if hasattr(self._wordlist, attr):
                 data = getattr(self._wordlist, attr)
