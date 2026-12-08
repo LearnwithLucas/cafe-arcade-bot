@@ -170,6 +170,8 @@ class GrindMixin:
                                            f"Ends <t:{race['ends_at']}:t> (<t:{race['ends_at']}:R>). "
                                            "Don't hop or log out until the bot says time's up.")
                 await self.grind_read_start(race)
+            elif race["state"] == "running" and now < race["ends_at"]:
+                await self.grind_warn(race, now)
             elif race["state"] == "running" and now >= race["ends_at"]:
                 race["state"] = "hop_end"
                 race["final_at"] = int(now) + END_HOP
@@ -183,6 +185,21 @@ class GrindMixin:
                     await self.grind_finish(race)
         except Exception:
             log.exception("Grind loop failed")
+
+    async def grind_warn(self, race: dict, now: float) -> None:
+        """Time warnings while the race runs: halfway, 3 minutes left, 1 minute left."""
+        left = race["ends_at"] - now
+        marks = [("half", race["minutes"] * 30, "\u23F3 **Halfway!** {m} minutes left. Keep going, and don't hop yet."),
+                 ("3", 180, "\u23F3 **3 minutes left!** Don't hop yet."),
+                 ("1", 60, "\u26A0\uFE0F **1 minute left!** Get ready to hop worlds when time's up.")]
+        marks = [m for m in marks if m[1] < race["minutes"] * 60]  # skip warnings longer than the race itself
+        due = [m for m in marks if left <= m[1] and m[0] not in race.get("warned", [])]
+        if not due:
+            return
+        race["warned"] = race.get("warned", []) + [m[0] for m in due]
+        await self.grind_save(race)
+        key, _, text = min(due, key=lambda m: m[1])  # if several are due at once, only the most urgent
+        await self.grind_say(race, text.format(m=max(1, round(left / 60))) + f" Ends <t:{race['ends_at']}:R>.")
 
     @grind_loop.before_loop
     async def _grind_wait(self) -> None:
