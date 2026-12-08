@@ -791,7 +791,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
-        "/grind setup, start, finish, board: XP race for clan events (mods start it)\n"
+        "/grind start, finish, cancel: XP race for the whole clan (mods)\n"
         "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
