@@ -1,12 +1,13 @@
 """OSRS quiz for TradingCow: /osrsquiz starts a round of multiple-choice questions with answer buttons.
 
-Flow per question: the card counts down while people answer with the A to D buttons. When time is up (or the
-host locks it early) answers close. In host mode (the default) the host then gets to call it: a private host
-panel shows the right answer and has Lock, Reveal, Next and Stop buttons, so nothing moves on until the host
-presses. With host off the quiz reveals and moves on by itself.
+Flow per question: the card counts down for 20 seconds while people answer with the A to D buttons. Players
+can switch answers; only the last one counts and every switch costs points. When time is up the card shows
+only the right answer and a separate results card lists who got it right, fastest first, plus the top 5.
+In host mode (the default) the host moves on with a private host panel, which is reposted at the bottom
+after every question so it never scrolls away. With host off the quiz moves on by itself.
 
-Scoring: a right answer is 10 points plus 1 per second left, and 3 or more right in a row adds a +5 streak
-bonus. At the end the top 3 are revealed one by one, third place first.
+Scoring for a right answer: 10 points, up to 20 more for speed, +5/+3/+1 for the fastest three, +5 on a
+streak of 3 or more, minus 2 per switch. At the end the top 3 are revealed one by one, third place first.
 
 Button clicks need no channel permissions, and when the bot can't post in the channel it posts everything
 as follow-ups to the /osrsquiz command (Discord allows those for 15 minutes).
@@ -37,11 +38,14 @@ QUIZ_CHANNEL_ID = int(os.getenv("OSRS_QUIZ_CHANNEL_ID", "1571254714836983848"))
 DEFAULT_COUNT = 15
 PICTURE_SHARE = 1 / 3  # about one question in three comes with a picture
 WINNERS = 3
-SECONDS = 25
-TICKS = (20, 15, 10, 5, 3, 2, 1)  # seconds left at which the countdown card is updated
+SECONDS = 20
+TICKS = (15, 10, 5, 3, 2, 1)  # seconds left at which the countdown card is updated
 PAUSE = 5  # host off: seconds between the reveal and the next question
 HOST_TIMEOUT = 300  # host on: reveal or move on by itself if the host does nothing for 5 minutes
 STREAK_AT, STREAK_BONUS = 3, 5
+BASE, SPEED = 10, 20  # right answer: BASE plus up to SPEED for answering fast
+FASTEST = (5, 3, 1)  # extra points for the first, second and third right answer of a round
+SWITCH_COST = 2
 FULL_BOARD_EVERY = 5
 COLOR = 0xC8A24A
 GREEN, RED = 0x2ECC71, 0xE74C3C
@@ -99,13 +103,14 @@ class Game:
     scores: dict[int, int] = field(default_factory=dict)
     right: dict[int, int] = field(default_factory=dict)
     streak: dict[int, int] = field(default_factory=dict)
-    answers: dict[int, tuple[int, float]] = field(default_factory=dict)  # user -> (option, when)
+    answers: dict[int, tuple[int, float]] = field(default_factory=dict)  # user -> (last option, when)
+    switches: dict[int, int] = field(default_factory=dict)  # user -> times switched this round
     asked_at: float = 0.0
     lock_evt: asyncio.Event = field(default_factory=asyncio.Event)
-    reveal_evt: asyncio.Event = field(default_factory=asyncio.Event)
     next_evt: asyncio.Event = field(default_factory=asyncio.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)  # set whenever state or index changes
-    panel: object = None  # coroutine function that edits the host panel (webhook tokens last 15 minutes)
+    panel_ix: discord.Interaction | None = None  # latest host interaction; its token posts the panel (15 min)
+    panel_msg: object = None  # the panel message on screen now, deleted when a new one is posted
 
     @property
     def total(self) -> int:
@@ -188,83 +193,86 @@ def mentions(users: list[int]) -> str:
 
 # ------------------------------------------------------------------ public cards
 
-def _head(game: Game, r: Round, color: int) -> discord.Embed:
+def _card(game: Game, r: Round, color: int) -> discord.Embed:
     n = game.index + 1
-    e = discord.Embed(title=f"\u2753 Question {n} of {game.total}  \u00b7  {r.category}", color=color)
+    e = discord.Embed(title=f"\u2753 Question {n} of {game.total}", color=color)
+    if r.category != r.question:  # "Where is this?" already says it all
+        e.set_author(name=r.category)
     if r.image:
         e.set_image(url=r.image)
     e.set_footer(text=f"{progress_bar(n, game.total)}  {n}/{game.total}")
     return e
 
 
+def _options(r: Round) -> str:
+    return "\n".join(f"{KEYCAPS[i]}  {o}" for i, o in enumerate(r.options))
+
+
 def open_card(game: Game, left: int) -> discord.Embed:
     r = game.current
-    e = _head(game, r, COLOR)
-    e.description = f"### {r.question}\n\n" + "\n".join(f"{KEYCAPS[i]}  {o}" for i, o in enumerate(r.options))
+    e = _card(game, r, COLOR)
+    e.description = f"### {r.question}\n\n{_options(r)}"
     clock = "\u23F0" if left <= 5 else "\u23F3"
     e.add_field(name=f"{clock} Time left", value=f"**{left} second{'s' if left != 1 else ''}**", inline=True)
     e.add_field(name="\U0001F64B Answered", value=f"**{len(game.answers)}**", inline=True)
     return e
 
 
-def locked_card(game: Game) -> discord.Embed:
+def answer_card(game: Game) -> discord.Embed:
+    """After time is up: the question with only the right answer left."""
     r = game.current
-    e = _head(game, r, 0x95A5A6)
-    e.description = f"### {r.question}\n\n" + "\n".join(f"{KEYCAPS[i]}  {o}" for i, o in enumerate(r.options))
-    e.add_field(name="\U0001F512 Answers are locked", value=f"**{len(game.answers)}** answered", inline=True)
-    e.add_field(name="\U0001F3A4 Up next", value="The host reveals the answer..." if game.host_mode
-                else "Revealing the answer...", inline=True)
+    e = _card(game, r, GREEN)
+    e.description = f"### {r.question}\n\n\u2705  **{LETTERS[r.correct]}. {r.options[r.correct]}**"
     return e
 
 
-def reveal_card(game: Game, winners: list[str]) -> discord.Embed:
-    r = game.current
-    counts = [0, 0, 0, 0]
-    for idx, _ in game.answers.values():
-        counts[idx] += 1
-    lines = []
-    for i, o in enumerate(r.options):
-        votes = f"  \u00b7  {counts[i]} \U0001F464"
-        lines.append(f"\u2705  **{LETTERS[i]}. {o}**{votes}" if i == r.correct else f"\u274C  ~~{LETTERS[i]}. {o}~~{votes}")
-    e = _head(game, r, GREEN)
-    e.description = f"### {r.question}\n\n" + "\n".join(lines)
-    e.add_field(name="\U0001F3AF Got it right", value=(", ".join(winners) or "Nobody this time!")[:1024], inline=False)
+def results_card(game: Game, rows: list[str], wrong: int) -> discord.Embed:
     n = game.index + 1
+    e = discord.Embed(title=f"\U0001F3AF Question {n} results", color=GREEN)
+    e.description = "\n".join(rows) if rows else "Nobody got this one!"
+    if wrong:
+        e.description += f"\n\n\u274C {wrong} got it wrong"
     full = n % FULL_BOARD_EVERY == 0 and n < game.total
     e.add_field(name="\U0001F4CA Full scoreboard" if full else "\U0001F4CA Top 5",
                 value=scoreboard(game, 15 if full else 5)[:1024], inline=False)
+    if not game.host_mode and n < game.total:
+        e.set_footer(text=f"Next question in {PAUSE} seconds")
     return e
 
 
 class AnswerView(discord.ui.View):
-    """Four letter buttons. Clicks need no channel permissions, so this works everywhere."""
+    """Four letter buttons. Players can switch: the last answer counts, every switch costs SWITCH_COST."""
 
-    def __init__(self, game: Game, round_index: int, reveal: Round | None = None, counts: list[int] | None = None):
+    def __init__(self, game: Game, round_index: int):
         super().__init__(timeout=None)
         self.game, self.round_index = game, round_index
         for i in range(4):
-            if reveal is None:
-                btn = discord.ui.Button(label=LETTERS[i], style=discord.ButtonStyle.primary)
-                btn.callback = self._answer(i)
-            else:
-                good = i == reveal.correct
-                btn = discord.ui.Button(label=f"{LETTERS[i]}  \u00b7  {counts[i] if counts else 0}", disabled=True,
-                                        style=discord.ButtonStyle.success if good else discord.ButtonStyle.secondary)
+            btn = discord.ui.Button(label=LETTERS[i], style=discord.ButtonStyle.primary)
+            btn.callback = self._answer(i)
             self.add_item(btn)
 
     def _answer(self, i: int):
         async def callback(interaction: discord.Interaction) -> None:
             g = self.game
+            uid = interaction.user.id
             if g.state != "open" or g.index != self.round_index:
-                await interaction.response.send_message("Too late, answers are locked for this one.", ephemeral=True)
+                await interaction.response.send_message("Too late, time is up for this one.", ephemeral=True)
                 return
-            if interaction.user.id in g.answers:
-                prev = g.answers[interaction.user.id][0]
-                await interaction.response.send_message(f"You already answered **{LETTERS[prev]}**.", ephemeral=True)
+            prev = g.answers.get(uid)
+            if prev and prev[0] == i:
+                await interaction.response.send_message(f"You already picked **{LETTERS[i]}**.", ephemeral=True)
                 return
-            g.answers[interaction.user.id] = (i, time.monotonic())
-            await interaction.response.send_message(
-                f"Locked in: **{LETTERS[i]}. {g.current.options[i]}**", ephemeral=True)
+            g.answers[uid] = (i, time.monotonic())
+            if prev:
+                g.switches[uid] = g.switches.get(uid, 0) + 1
+                k = g.switches[uid]
+                await interaction.response.send_message(
+                    f"Switched to **{LETTERS[i]}. {g.current.options[i]}**. Only your last answer counts. "
+                    f"Switching costs {SWITCH_COST} points each time (so far: -{k * SWITCH_COST}).", ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    f"Locked in: **{LETTERS[i]}. {g.current.options[i]}**. You can still switch, "
+                    f"but each switch costs {SWITCH_COST} points.", ephemeral=True)
         return callback
 
 
@@ -276,17 +284,16 @@ def panel_embed(game: Game) -> discord.Embed:
         e.description = "The quiz is over. Thanks for hosting!"
         return e
     r = game.current
-    status = {"starting": "\u23F3 Starting soon", "open": "\U0001F7E2 Answers open",
-              "locked": "\U0001F512 Answers locked, press **Reveal** when you're ready",
-              "revealed": "\u2705 Revealed, press **Next** when you're ready"}[game.state]
-    e.description = (f"**Question {game.index + 1} of {game.total}**  \u00b7  {r.category}\n{r.question}\n\n"
-                     f"Right answer: ||**{LETTERS[r.correct]}. {r.options[r.correct]}**|| (click to show)\n\n"
-                     f"{status}\n\U0001F64B {len(game.answers)} answered so far")
-    if game.index + 1 < game.total:
+    last = game.index + 1 >= game.total
+    status = {"starting": "\u23F3 Starting soon", "open": "\U0001F7E2 Answers open, time is running",
+              "revealed": "\u2705 Answer shown. Press **Show winners** when you're ready" if last
+              else "\u2705 Answer shown. Press **Next question** when you're ready"}.get(game.state, "")
+    e.description = (f"**Question {game.index + 1} of {game.total}**  \u00b7  {r.category}\n{r.question}\n"
+                     f"Answer: ||**{LETTERS[r.correct]}. {r.options[r.correct]}**||\n\n{status}")
+    if not last:
         nr = game.rounds[game.index + 1]
         e.add_field(name="Coming up next", value=f"{nr.question}\n||{LETTERS[nr.correct]}. {nr.options[nr.correct]}||",
                     inline=False)
-    e.set_footer(text="Buttons: Lock closes answers early, Reveal shows the answer, Next moves on.")
     return e
 
 
@@ -294,80 +301,53 @@ class HostPanel(discord.ui.View):
     def __init__(self, game: Game) -> None:
         super().__init__(timeout=None)
         self.game = game
-        s = game.state
         last = game.index + 1 >= game.total
-        self.add_item(self._btn("Lock answers", "\U0001F512", discord.ButtonStyle.secondary, s != "open", self._lock))
-        self.add_item(self._btn("Reveal", "\U0001F441\uFE0F", discord.ButtonStyle.success,
-                                s not in ("open", "locked"), self._reveal))
-        self.add_item(self._btn("Show winners" if last else "Next question", "\U0001F3C6" if last else "\u27A1\uFE0F",
-                                discord.ButtonStyle.primary, s != "revealed", self._next))
-        self.add_item(self._btn("Refresh", "\U0001F504", discord.ButtonStyle.secondary, s == "done", self._refresh))
-        self.add_item(self._btn("Stop quiz", "\u23F9\uFE0F", discord.ButtonStyle.danger, s == "done", self._stop))
-
-    @staticmethod
-    def _btn(label, emoji, style, disabled, cb):
-        b = discord.ui.Button(label=label, emoji=emoji, style=style, disabled=disabled)
-        b.callback = cb
-        return b
+        nxt = discord.ui.Button(label="Show winners" if last else "Next question",
+                                emoji="\U0001F3C6" if last else "\u27A1\uFE0F", style=discord.ButtonStyle.success,
+                                disabled=game.state != "revealed")
+        nxt.callback = self._next
+        stop = discord.ui.Button(label="Stop quiz", emoji="\u23F9\uFE0F", style=discord.ButtonStyle.danger,
+                                 disabled=game.state == "done")
+        stop.callback = self._stop
+        self.add_item(nxt)
+        self.add_item(stop)
 
     async def _guard(self, interaction: discord.Interaction) -> bool:
         from .bot import can_configure  # late import, bot.py imports this module
         if interaction.user.id != self.game.host_id and not can_configure(interaction):
             await interaction.response.send_message("Only the quiz host can use this.", ephemeral=True)
             return False
+        await interaction.response.defer()  # no new message; the game reposts the panel itself
+        self.game.panel_ix = interaction  # fresh token for the next reposts
         return True
-
-    async def _after(self, interaction: discord.Interaction, wait_for: str | None = None) -> None:
-        """Defer, wait briefly for the game to reach the next state, then redraw this panel."""
-        await interaction.response.defer()
-        g = self.game
-        g.panel = interaction.edit_original_response
-        if wait_for:
-            end = time.monotonic() + 8
-            while g.state not in (wait_for, "done") and time.monotonic() < end:
-                g.changed.clear()
-                try:
-                    await asyncio.wait_for(g.changed.wait(), timeout=end - time.monotonic())
-                except asyncio.TimeoutError:
-                    break
-        await refresh_panel(g)
-
-    async def _lock(self, interaction: discord.Interaction) -> None:
-        if await self._guard(interaction):
-            self.game.lock_evt.set()
-            await self._after(interaction, "locked")
-
-    async def _reveal(self, interaction: discord.Interaction) -> None:
-        if await self._guard(interaction):
-            self.game.lock_evt.set()
-            self.game.reveal_evt.set()
-            await self._after(interaction, "revealed")
 
     async def _next(self, interaction: discord.Interaction) -> None:
         if await self._guard(interaction):
             self.game.next_evt.set()
-            await self._after(interaction, "open")
-
-    async def _refresh(self, interaction: discord.Interaction) -> None:
-        if await self._guard(interaction):
-            await self._after(interaction)
 
     async def _stop(self, interaction: discord.Interaction) -> None:
         if await self._guard(interaction):
             g = self.game
             g.stopped = True
-            g.lock_evt.set(), g.reveal_evt.set(), g.next_evt.set()
-            await self._after(interaction, "done")
+            g.lock_evt.set(), g.next_evt.set()
 
 
-async def refresh_panel(game: Game) -> None:
-    """Redraw the host panel through the latest panel interaction (tokens last 15 minutes)."""
-    if not game.panel:
+async def repost_panel(game: Game) -> None:
+    """Post a fresh host panel at the bottom of the channel and delete the old one."""
+    if not game.host_mode or not game.panel_ix:
         return
     try:
-        await game.panel(embed=panel_embed(game), view=HostPanel(game))
+        new = await game.panel_ix.followup.send(embed=panel_embed(game), view=HostPanel(game), ephemeral=True,
+                                                wait=True)
     except discord.HTTPException:
-        pass  # token expired or panel dismissed: the host can press any button or use /osrsquiz panel:True
+        log.info("Quiz: could not repost the host panel (token expired?), use /osrsquiz panel:True")
+        return
+    old, game.panel_msg = game.panel_msg, new
+    if old:
+        try:
+            await old.delete()
+        except discord.HTTPException:
+            pass
 
 
 # ------------------------------------------------------------------ the game
@@ -381,29 +361,58 @@ async def wait_any(events: list[asyncio.Event], timeout: float) -> None:
             w.cancel()
 
 
-async def countdown_start(poster: Poster, game: Game, intro_msg) -> None:
+async def countdown_start(game: Game, intro_msg) -> None:
     for k in (3, 2, 1):
-        e = intro_msg.embeds[0] if intro_msg and intro_msg.embeds else discord.Embed(color=COLOR)
-        e.set_footer(text=f"Starting in {k}...")
         try:
-            if intro_msg:
+            if intro_msg and intro_msg.embeds:
+                e = intro_msg.embeds[0]
+                e.set_footer(text=f"Starting in {k}...")
                 await intro_msg.edit(embed=e)
         except discord.HTTPException:
             pass
         await asyncio.sleep(1)
 
 
-async def play_round(poster: Poster, game: Game) -> None:
+def score_round(game: Game) -> tuple[list[str], int]:
+    """Score the last answers, fastest first. Returns the results lines and how many got it wrong."""
     r = game.current
-    game.answers = {}
-    game.lock_evt.clear(), game.reveal_evt.clear(), game.next_evt.clear()
+    rows, wrong, place = [], 0, 0
+    for uid, (idx, at) in sorted(game.answers.items(), key=lambda kv: kv[1][1]):
+        game.scores.setdefault(uid, 0)
+        cost = game.switches.get(uid, 0) * SWITCH_COST
+        if idx != r.correct:
+            wrong += 1
+            game.streak[uid] = 0
+            game.scores[uid] = max(0, game.scores[uid] - cost)
+            continue
+        took = max(0.0, at - game.asked_at)
+        speed = round(SPEED * max(0.0, SECONDS - took) / SECONDS)
+        fast = FASTEST[place] if place < len(FASTEST) else 0
+        game.streak[uid] = game.streak.get(uid, 0) + 1
+        streak = STREAK_BONUS if game.streak[uid] >= STREAK_AT else 0
+        pts = max(0, BASE + speed + fast + streak - cost)
+        game.scores[uid] += pts
+        game.right[uid] = game.right.get(uid, 0) + 1
+        mark = MEDALS[place] if place < 3 else f"`{place + 1}.`"
+        extra = (f"  \U0001F525+{streak}" if streak else "") + (f"  \U0001F501-{cost}" if cost else "")
+        rows.append(f"{mark} <@{uid}>  **+{pts}**  ({took:.1f}s){extra}")
+        place += 1
+    for uid in list(game.streak):  # no answer also breaks a streak
+        if uid not in game.answers:
+            game.streak[uid] = 0
+    return rows, wrong
+
+
+async def play_round(poster: Poster, game: Game) -> None:
+    game.answers, game.switches = {}, {}
+    game.lock_evt.clear(), game.next_evt.clear()
     game.asked_at = time.monotonic()
     ends = game.asked_at + SECONDS
     game.set_state("open")
     msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
-    await refresh_panel(game)
+    await repost_panel(game)
 
-    for tick in TICKS:  # live countdown and answer count until time is up or the host locks
+    for tick in TICKS:  # live countdown and answer count
         await wait_any([game.lock_evt], max(0.0, ends - tick - time.monotonic()))
         if game.lock_evt.is_set():
             break
@@ -415,36 +424,11 @@ async def play_round(poster: Poster, game: Game) -> None:
         await wait_any([game.lock_evt], max(0.0, ends - time.monotonic()))
 
     game.set_state("locked")
-    await msg.edit(embed=locked_card(game), view=None)
-    await refresh_panel(game)
-    if game.host_mode:
-        await wait_any([game.reveal_evt], HOST_TIMEOUT)
-    else:
-        await asyncio.sleep(2)
-
-    # score this round
-    winners = []
-    for uid, (idx, at) in sorted(game.answers.items(), key=lambda kv: kv[1][1]):
-        game.scores.setdefault(uid, 0)
-        if idx == r.correct:
-            game.streak[uid] = game.streak.get(uid, 0) + 1
-            pts = 10 + max(0, SECONDS - int(at - game.asked_at))  # faster = more points
-            bonus = STREAK_BONUS if game.streak[uid] >= STREAK_AT else 0
-            game.scores[uid] += pts + bonus
-            game.right[uid] = game.right.get(uid, 0) + 1
-            winners.append(f"<@{uid}> +{pts}" + (f" \U0001F525+{bonus}" if bonus else ""))
-        else:
-            game.streak[uid] = 0
-    for uid in list(game.streak):  # no answer also breaks a streak
-        if uid not in game.answers:
-            game.streak[uid] = 0
-
-    counts = [0, 0, 0, 0]
-    for idx, _ in game.answers.values():
-        counts[idx] += 1
+    rows, wrong = score_round(game)
+    await msg.edit(embed=answer_card(game), view=None)
+    await poster.send(embed=results_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none())
     game.set_state("revealed")
-    await msg.edit(embed=reveal_card(game, winners), view=AnswerView(game, game.index, reveal=r, counts=counts))
-    await refresh_panel(game)
+    await repost_panel(game)
 
 
 async def reveal_winners(poster: Poster, game: Game) -> None:
@@ -463,8 +447,7 @@ async def reveal_winners(poster: Poster, game: Game) -> None:
         await poster.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
         await asyncio.sleep(4)
     final = discord.Embed(title="\U0001F4CA Final scores", color=COLOR, description=scoreboard(game, 15)[:4000])
-    final.set_footer(text=f"Right answer: 10 points + 1 per second left, +{STREAK_BONUS} for {STREAK_AT}+ in a row. "
-                          "Play again with /osrsquiz")
+    final.set_footer(text="Play again with /osrsquiz")
     await poster.send(embed=final)
     lines = [f"{MEDALS[place - 1]} {mentions(users)} ({pts} points)" for place, users, pts in places]
     await poster.send(content="\U0001F389\U0001F451 Big shoutout to our OSRS quiz winners!\n" + "\n".join(lines)
@@ -474,7 +457,7 @@ async def reveal_winners(poster: Poster, game: Game) -> None:
 
 async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
     try:
-        await countdown_start(poster, game, intro_msg)
+        await countdown_start(game, intro_msg)
         for i in range(game.total):
             if game.stopped:
                 break
@@ -496,7 +479,11 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
         log.exception("OSRS quiz crashed")
     finally:
         game.set_state("done")
-        await refresh_panel(game)
+        if game.panel_msg:
+            try:
+                await game.panel_msg.edit(embed=panel_embed(game), view=None)
+            except discord.HTTPException:
+                pass
         GAMES.pop(game.channel_id, None)
 
 
@@ -536,18 +523,22 @@ async def pick_questions(store, count: int) -> list[Round]:
 
 # ------------------------------------------------------------------ command
 
-async def send_panel(interaction: discord.Interaction, game: Game, followup: bool) -> None:
-    if followup:
-        msg = await interaction.followup.send(embed=panel_embed(game), view=HostPanel(game), ephemeral=True, wait=True)
-        game.panel = msg.edit
-    else:
-        await interaction.response.send_message(embed=panel_embed(game), view=HostPanel(game), ephemeral=True)
-        game.panel = interaction.edit_original_response
+async def send_panel(interaction: discord.Interaction, game: Game) -> None:
+    """/osrsquiz panel:True: a new panel now, and this command's token for the reposts after it."""
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    game.panel_ix = interaction
+    old, game.panel_msg = game.panel_msg, await interaction.followup.send(
+        embed=panel_embed(game), view=HostPanel(game), ephemeral=True, wait=True)
+    if old:
+        try:
+            await old.delete()
+        except discord.HTTPException:
+            pass
 
 
-@app_commands.command(name="osrsquiz", description="Start an OSRS quiz: multiple choice, the host calls the answers")
+@app_commands.command(name="osrsquiz", description="Start an OSRS quiz: multiple choice, the host moves it on")
 @app_commands.describe(questions=f"How many questions (default {DEFAULT_COUNT}, max 25)",
-                       host="You reveal each answer and move on with a private host panel (default on)",
+                       host="You move on to each next question with a private host panel (default on)",
                        panel="Get the host panel again for the quiz that is running",
                        stop="Stop the quiz that is running")
 async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
@@ -565,10 +556,10 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
             await interaction.response.send_message("Only the quiz host can do that.", ephemeral=True)
             return
         if panel:
-            await send_panel(interaction, running, followup=False)
+            await send_panel(interaction, running)
             return
         running.stopped = True
-        running.lock_evt.set(), running.reveal_evt.set(), running.next_evt.set()
+        running.lock_evt.set(), running.next_evt.set()
         await interaction.response.send_message("Stopping the quiz.", ephemeral=True)
         return
     if running:
@@ -581,10 +572,11 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
         title="\u2694\uFE0F OSRS Quiz",
         description=f"{interaction.user.mention} is hosting a quiz with **{game.total} questions**!",
         color=COLOR)
-    intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. One answer each!", inline=True)
+    intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts", inline=True)
     intro.add_field(name="\u23F3 Time", value=f"{SECONDS} seconds per question", inline=True)
-    intro.add_field(name="\U0001F3C6 Points", value="10 per right answer + 1 per second left", inline=True)
+    intro.add_field(name="\U0001F3C6 Points", value="Right answer: 10 + up to 20 for speed. Fastest three get +5, +3, +1", inline=True)
     intro.add_field(name="\U0001F525 Streaks", value=f"{STREAK_AT} right in a row: +{STREAK_BONUS} per answer", inline=True)
+    intro.add_field(name="\U0001F501 Switching", value=f"-{SWITCH_COST} points every time you switch", inline=True)
     intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Name the boss, the place or the item", inline=True)
     intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
     intro.set_footer(text="Get ready...")
@@ -595,7 +587,7 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     except discord.HTTPException:
         pass
     if host:
-        await send_panel(interaction, game, followup=True)
+        game.panel_ix = interaction  # the panel is posted with each question
     task = asyncio.create_task(run_game(Poster(interaction), game, intro_msg))
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
