@@ -798,7 +798,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
         "/grind start, status, finish, cancel: XP race for the whole clan (admins)\n"
-        "/osrsquiz: start an OSRS quiz (multiple choice, 25 seconds per question)\n"
+        "/osrsquiz: start an OSRS quiz (15 questions, some with pictures, top 3 win)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
     await interaction.response.send_message(embed=e, ephemeral=True)
