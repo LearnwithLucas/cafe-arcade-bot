@@ -1,6 +1,6 @@
 """OSRS quiz for TradingCow: /osrsquiz starts a round of multiple-choice questions with answer buttons.
 
-Each question has four answer buttons and a countdown. Everyone can answer once; a right answer scores
+Some questions show a picture of a boss or a place. Each question has four answer buttons and a countdown. Everyone can answer once; a right answer scores
 10 points plus 1 per second left. After each question the right answer, who got it and the scores show.
 Button clicks need no channel permissions, and when the bot can't post in the channel it posts everything
 as follow-ups to the /osrsquiz command (Discord allows those for 15 minutes).
@@ -17,11 +17,17 @@ from dataclasses import dataclass, field
 import discord
 from discord import app_commands
 
+from .quiz_pictures import PICTURE_QUESTIONS
 from .quiz_questions import QUESTIONS
 
 log = logging.getLogger("tradingcow.quiz")
 
-QUIZ_CHANNEL_ID = int(os.getenv("QUIZ_CHANNEL_ID", "1465420490758688769"))
+# Test channel only for now. A new variable name, so an old QUIZ_CHANNEL_ID on the host can't point it
+# back at the main quiz channel (1465420490758688769) by accident.
+QUIZ_CHANNEL_ID = int(os.getenv("OSRS_QUIZ_CHANNEL_ID", "1571254714836983848"))
+DEFAULT_COUNT = 15
+PICTURE_SHARE = 1 / 3  # about one question in three comes with a picture
+WINNERS = 3
 SECONDS = 25
 PAUSE = 5  # seconds between the answer reveal and the next question
 COLOR = 0xC8A24A
@@ -32,7 +38,7 @@ LETTERS = "ABCD"
 class Game:
     channel_id: int
     host_id: int
-    questions: list[tuple[str, str, list[str]]]
+    questions: list[tuple[str, str, list[str], str | None]]  # question, answer, wrong answers, image url
     stopped: bool = False
     scores: dict[int, int] = field(default_factory=dict)
     right: dict[int, int] = field(default_factory=dict)
@@ -86,7 +92,8 @@ def scoreboard(game: Game, limit: int = 5) -> str:
 
 
 def question_embed(n: int, total: int, question: str, options: list[str], correct: int | None = None,
-                   ends: int | None = None, last: bool = False, winners: str = "", board: str = "") -> discord.Embed:
+                   ends: int | None = None, last: bool = False, winners: str = "", board: str = "",
+                   image: str | None = None) -> discord.Embed:
     """While open: options with a countdown. Revealed: right answer ticked, the rest struck out, who got it, scores."""
     lines = []
     for i, o in enumerate(options):
@@ -105,8 +112,25 @@ def question_embed(n: int, total: int, question: str, options: list[str], correc
         e.add_field(name="Got it right", value=winners or "Nobody this time!", inline=False)
         e.add_field(name="Scores", value=board, inline=False)
         e.add_field(name="Next", value="That was the last one!" if last else f"Next question in {PAUSE} seconds", inline=False)
+    if image:
+        e.set_image(url=image)
     e.set_footer(text=f"{progress_bar(n, total)}  {n}/{total}")
     return e
+
+
+def podium(game: Game) -> list[tuple[int, list[int], int]]:
+    """Top WINNERS places as (place, users, points). Players on the same score share a place."""
+    groups: dict[int, list[int]] = {}
+    for uid, pts in game.scores.items():
+        if pts > 0:
+            groups.setdefault(pts, []).append(uid)
+    out, place = [], 1
+    for pts in sorted(groups, reverse=True):
+        if place > WINNERS:
+            break
+        out.append((place, groups[pts], pts))
+        place += len(groups[pts])
+    return out
 
 
 class QuestionView(discord.ui.View):
@@ -156,7 +180,7 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
     n = 0
     try:
         await asyncio.sleep(delay)
-        for n, (question, answer, wrong) in enumerate(game.questions, start=1):
+        for n, (question, answer, wrong, image) in enumerate(game.questions, start=1):
             if game.stopped:
                 n -= 1
                 break
@@ -165,7 +189,7 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
             correct = options.index(answer)
             ends = int(time.time()) + SECONDS
             game.answers, game.asked_at, game.open = {}, time.monotonic(), True
-            msg = await poster.send(embed=question_embed(n, total, question, options, ends=ends),
+            msg = await poster.send(embed=question_embed(n, total, question, options, ends=ends, image=image),
                                     view=QuestionView(game, options))
             await asyncio.sleep(SECONDS)
             game.open = False
@@ -179,25 +203,28 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
                     winners.append(f"<@{uid}> +{pts}")
             last = n == total or game.stopped
             await msg.edit(embed=question_embed(n, total, question, options, correct=correct, last=last,
-                                                winners=", ".join(winners)[:1024], board=scoreboard(game)),
+                                                winners=", ".join(winners)[:1024], board=scoreboard(game),
+                                                image=image),
                            view=QuestionView(game, options, correct))
             if not last:
                 await asyncio.sleep(PAUSE)
-        ranked = sorted(game.scores.items(), key=lambda kv: -kv[1])
+        places = podium(game)
         title = "\u23F9\uFE0F Quiz stopped" if game.stopped else "\U0001F3C1 Quiz finished!"
         end = discord.Embed(title=title, color=COLOR, description=(
             (f"Stopped after {n} of {total} questions.\n\n" if game.stopped else f"All {total} questions done!\n\n")
             + "**Final scores**\n" + scoreboard(game, 15)))
-        if ranked and ranked[0][1] > 0:
-            end.add_field(name="\U0001F451 Winner", value=f"<@{ranked[0][0]}> with **{ranked[0][1]}** points")
+        if places:
+            end.add_field(name="\U0001F451 Winners", inline=False, value="\n".join(
+                f"{MEDALS[place - 1]} " + " and ".join(f"<@{u}>" for u in users) + f" with **{pts}** points"
+                for place, users, pts in places))
         end.set_footer(text="Right answer: 10 points + 1 per second left. Play again with /osrsquiz")
         await poster.send(embed=end)
-        if ranked and ranked[0][1] > 0 and not game.stopped:
-            top = [uid for uid, pts in ranked if pts == ranked[0][1]]
-            who = " and ".join(f"<@{u}>" for u in top)
+        if places and not game.stopped:
+            lines = [f"{MEDALS[place - 1]} " + " and ".join(f"<@{u}>" for u in users) + f" ({pts} points)"
+                     for place, users, pts in places]
             await poster.send(
-                content=(f"\U0001F389\U0001F451 Big shoutout to {who} for winning the OSRS quiz with "
-                         f"**{ranked[0][1]} points**! GG everyone \U0001F44F"),
+                content="\U0001F389\U0001F451 Big shoutout to our OSRS quiz winners!\n" + "\n".join(lines)
+                        + "\nGG everyone \U0001F44F",
                 allowed_mentions=discord.AllowedMentions(users=True))
     except Exception:
         log.exception("OSRS quiz crashed")
@@ -205,25 +232,36 @@ async def run_game(poster: Poster, game: Game, delay: int = 0) -> None:
         GAMES.pop(game.channel_id, None)
 
 
-async def pick_questions(store, count: int) -> list[tuple[str, str, list[str]]]:
-    """No repeats: questions already asked are skipped until the whole list has been used once."""
-    used = set(filter(None, (await store.get("quiz:used") or "").split("\n")))
-    fresh = [q for q in QUESTIONS if q[0] not in used]
+async def pick_from(store, key: str, pool: list[tuple], count: int, ident) -> list[tuple]:
+    """No repeats: questions already asked are skipped until the whole pool has been used once."""
+    used = set(filter(None, (await store.get(key) or "").split("\n")))
+    fresh = [q for q in pool if ident(q) not in used]
     random.shuffle(fresh)
     picked = fresh[:count]
-    if len(picked) < count:  # list used up: start a new cycle
+    if len(picked) < count:  # pool used up: start a new cycle
         used = set()
-        rest = [q for q in QUESTIONS if q not in picked]
+        rest = [q for q in pool if q not in picked]
         random.shuffle(rest)
         picked += rest[:count - len(picked)]
-    used.update(q[0] for q in picked)
-    await store.set("quiz:used", "\n".join(sorted(used)))
+    used.update(ident(q) for q in picked)
+    await store.set(key, "\n".join(sorted(used)))
+    return picked
+
+
+async def pick_questions(store, count: int) -> list[tuple[str, str, list[str], str | None]]:
+    """Text questions with about a third picture questions (which boss, where is this) mixed in."""
+    n_pics = min(len(PICTURE_QUESTIONS), round(count * PICTURE_SHARE))
+    pics = await pick_from(store, "quiz:used_pics", PICTURE_QUESTIONS, n_pics, lambda q: q[3])
+    text = await pick_from(store, "quiz:used", QUESTIONS, count - len(pics), lambda q: q[0])
+    picked = [(q, a, w, None) for q, a, w in text] + [tuple(q) for q in pics]
+    random.shuffle(picked)
     return picked
 
 
 @app_commands.command(name="osrsquiz", description="Start an OSRS quiz: multiple choice, 25 seconds per question")
-@app_commands.describe(questions="How many questions (default 20, max 25)", stop="Stop the quiz that is running")
-async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = 20,
+@app_commands.describe(questions=f"How many questions (default {DEFAULT_COUNT}, max 25)",
+                       stop="Stop the quiz that is running")
+async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
                        stop: bool = False) -> None:
     if interaction.channel_id != QUIZ_CHANNEL_ID:
         await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
@@ -252,7 +290,10 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     intro.add_field(name="\U0001F4DD How to play", value="Press the button with your answer", inline=True)
     intro.add_field(name="\u23F3 Time", value=f"{SECONDS} seconds per question", inline=True)
     intro.add_field(name="\U0001F3C6 Points", value="10 per right answer + 1 per second left", inline=True)
-    intro.set_footer(text=f"First question in 5 seconds... \u00b7 {len(QUESTIONS)} questions in the pool, no repeats")
+    intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
+    intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Some questions show a boss or a place", inline=True)
+    intro.set_footer(text=f"First question in 5 seconds... \u00b7 "
+                          f"{len(QUESTIONS) + len(PICTURE_QUESTIONS)} questions in the pool, no repeats")
     await interaction.response.send_message(embed=intro)
     task = asyncio.create_task(run_game(Poster(interaction), game, delay=5))
     TASKS.add(task)
