@@ -2,7 +2,8 @@
 
 Flow per question: the card counts down for 20 seconds while people answer with the A to D buttons. Players
 can switch answers; only the last one counts and every switch costs points. When time is up the card shows
-only the right answer and a separate results card lists who got it right, fastest first, plus the top 5.
+only the right answer and a separate results card lists who got it right, fastest first. Totals stay
+hidden from players until the podium; the host sees them in the host panel.
 In host mode (the default) the host moves on with a private host panel, which is reposted at the bottom
 after every question so it never scrolls away. With host off the quiz moves on by itself.
 
@@ -46,7 +47,6 @@ STREAK_AT, STREAK_BONUS = 3, 5
 BASE, SPEED = 10, 20  # right answer: BASE plus up to SPEED for answering fast
 FASTEST = (5, 3, 1)  # extra points for the first, second and third right answer of a round
 SWITCH_COST = 2
-FULL_BOARD_EVERY = 5
 COLOR = 0xC8A24A
 GREEN, RED = 0x2ECC71, 0xE74C3C
 LETTERS = "ABCD"
@@ -227,15 +227,14 @@ def answer_card(game: Game) -> discord.Embed:
 
 
 def results_card(game: Game, rows: list[str], wrong: int) -> discord.Embed:
-    n = game.index + 1
-    e = discord.Embed(title=f"\U0001F3AF Question {n} results", color=GREEN)
-    e.description = "\n".join(rows) if rows else "Nobody got this one!"
+    """Per-question results only. The running total stays hidden until the podium, to keep it exciting."""
+    r = game.current
+    e = discord.Embed(title=f"\U0001F3AF Question {game.index + 1} results", color=GREEN)
+    e.description = (f"The right answer is **{LETTERS[r.correct]}. {r.options[r.correct]}**\n\n"
+                     + ("**Got it right, fastest first**\n" + "\n".join(rows) if rows else "Nobody got this one!"))
     if wrong:
         e.description += f"\n\n\u274C {wrong} got it wrong"
-    full = n % FULL_BOARD_EVERY == 0 and n < game.total
-    e.add_field(name="\U0001F4CA Full scoreboard" if full else "\U0001F4CA Top 5",
-                value=scoreboard(game, 15 if full else 5)[:1024], inline=False)
-    if not game.host_mode and n < game.total:
+    if not game.host_mode and game.index + 1 < game.total:
         e.set_footer(text=f"Next question in {PAUSE} seconds")
     return e
 
@@ -290,6 +289,8 @@ def panel_embed(game: Game) -> discord.Embed:
               else "\u2705 Answer shown. Press **Next question** when you're ready"}.get(game.state, "")
     e.description = (f"**Question {game.index + 1} of {game.total}**  \u00b7  {r.category}\n{r.question}\n"
                      f"Answer: ||**{LETTERS[r.correct]}. {r.options[r.correct]}**||\n\n{status}")
+    if game.scores:
+        e.add_field(name="\U0001F4CA Standings (hidden from players)", value=scoreboard(game, 10)[:1024], inline=False)
     if not last:
         nr = game.rounds[game.index + 1]
         e.add_field(name="Coming up next", value=f"{nr.question}\n||{LETTERS[nr.correct]}. {nr.options[nr.correct]}||",
