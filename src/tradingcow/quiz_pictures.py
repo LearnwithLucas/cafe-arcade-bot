@@ -53,3 +53,33 @@ PICTURE_QUESTIONS: list[tuple[str, str, list[str], str]] = [
     ("Where is this?", "Edgeville", ["Barbarian Village", "Draynor Village", "Taverley"], WIKI + "Edgeville.png"),
     ("Where is this?", "Prifddinas", ["Lletya", "Zanaris", "Darkmeyer"], WIKI + "Prifddinas.png"),
 ]
+
+# Which item is this?
+_ITEMS = [
+    ("Twisted bow", ["Craw's bow", "Dragon hunter crossbow", "Bow of faerdhinen"]),
+    ("Abyssal whip", ["Abyssal tentacle", "Dragon scimitar", "Rune scimitar"]),
+    ("Dragon claws", ["Dragon dagger", "Dragon scimitar", "Granite maul"]),
+    ("Armadyl godsword", ["Saradomin godsword", "Bandos godsword", "Zamorak godsword"]),
+    ("Saradomin godsword", ["Armadyl godsword", "Bandos godsword", "Ancient godsword"]),
+    ("Toxic blowpipe", ["Toxic trident", "Dragon dart", "Craw's bow"]),
+    ("Elysian spirit shield", ["Spectral spirit shield", "Arcane spirit shield", "Blessed spirit shield"]),
+    ("Dragon warhammer", ["Elder maul", "Granite maul", "Statius's warhammer"]),
+    ("Tumeken's shadow", ["Sanguinesti staff", "Kodai wand", "Trident of the swamp"]),
+    ("Osmumten's fang", ["Ghrazi rapier", "Dragon dagger", "Abyssal dagger"]),
+    ("Ghrazi rapier", ["Osmumten's fang", "Blade of saeldor", "Abyssal dagger"]),
+    ("Bandos chestplate", ["Torva platebody", "Armadyl chestplate", "Rune platebody"]),
+    ("Amulet of torture", ["Amulet of fury", "Necklace of anguish", "Occult necklace"]),
+    ("Fire cape", ["Infernal cape", "Obsidian cape", "Firemaking cape"]),
+    ("Infernal cape", ["Fire cape", "Quiver", "Mythical cape"]),
+    ("Granite maul", ["Elder maul", "Dragon warhammer", "Rune warhammer"]),
+    ("Barrows gloves", ["Ferocious gloves", "Dragon gloves", "Regen bracelet"]),
+]
+PICTURE_QUESTIONS += [
+    ("Which item is this?", name, wrong, WIKI + name.replace(" ", "_").replace("'", "%27") + "_detail.png")
+    for name, wrong in _ITEMS
+]
+
+
+def category_of(question: str) -> str:
+    return {"Which boss is this?": "Name the boss", "Where is this?": "Where is this?",
+            "Which item is this?": "Name the item"}.get(question, "Picture round")
