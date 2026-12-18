@@ -184,7 +184,17 @@ class Poster:
                 log.warning("Quiz: no permission to post in channel %s, using interaction follow-ups",
                             getattr(self.channel, "id", "?"))
                 self.use_followup = True
-        return await self.interaction.followup.send(wait=True, **kwargs)
+        # Follow-ups need a live interaction token, and a token only lasts 15 minutes. The host's latest panel
+        # press is always fresh, so post through that one first (this is what crashed the live quiz).
+        tokens = [self.game.panel_ix] if self.game is not None and self.game.panel_ix else []
+        tokens.append(self.interaction)
+        last_err = None
+        for ix in tokens:
+            try:
+                return await ix.followup.send(wait=True, **kwargs)
+            except discord.HTTPException as err:
+                last_err = err
+        raise last_err
 
 
 # ------------------------------------------------------------------ text helpers
@@ -427,8 +437,8 @@ async def repost_panel(game: Game) -> None:
     try:
         new = await game.panel_ix.followup.send(embed=panel_embed(game), view=HostPanel(game), ephemeral=True,
                                                 wait=True)
-    except discord.HTTPException:
-        log.info("Quiz: could not repost the host panel (token expired?), use /osrsquiz panel:True")
+    except Exception:
+        log.info("Quiz: could not repost the host panel (token expired?), use /brainbattle panel:True", exc_info=True)
         return
     old, game.panel_msg = game.panel_msg, new
     if old:
@@ -626,7 +636,15 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
             if game.stopped:
                 break
             game.index = i
-            await play_round(poster, game)
+            try:
+                await play_round(poster, game)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # one failed question must never end the whole quiz
+                log.exception("Quiz: question %s failed, carrying on", i + 1)
+                game.open_card = None
+                game.set_state("revealed")
+                await repost_panel(game)
             if game.stopped:
                 break
             if game.host_mode:
@@ -735,12 +753,18 @@ async def remember(game: Game) -> None:
     """Note the running quiz (channel and open card) so a restart can close it cleanly."""
     if game.store:
         card = getattr(game.open_card, "id", 0) or 0
-        await game.store.set(RUN_KEY, f"{game.channel_id}:{card}")
+        try:  # the database can be busy (price collector writing): never let that stop the quiz
+            await game.store.set(RUN_KEY, f"{game.channel_id}:{card}")
+        except Exception:
+            log.warning("Quiz: could not save the running quiz", exc_info=True)
 
 
 async def forget(store) -> None:
     if store:
-        await store.set(RUN_KEY, "")
+        try:
+            await store.set(RUN_KEY, "")
+        except Exception:
+            log.warning("Quiz: could not clear the running quiz", exc_info=True)
 
 
 def stop_game(game: Game) -> None:
@@ -799,12 +823,12 @@ async def carry_over(channel, before_round: int) -> tuple[dict[int, int], dict[i
     right: dict[int, int] = {}
     pat = re.compile(r"<@!?(\d+)>\s+\*\*\+(\d+)\*\*")
     try:
-        async for m in channel.history(limit=300):
+        async for m in channel.history(limit=5000):
             if not m.author.bot or not m.embeds:
                 continue
             e = m.embeds[0]
-            if e.title == quiz_event.TITLE:  # the rules card: this quiz started here
-                break
+            if e.title == quiz_event.TITLE and "Round 1:" in (e.description or ""):
+                break  # the rules card of a fresh start (round 1): this quiz started here
             author = e.author.name if e.author else ""
             if not (e.title or "").startswith("\u2753 Question") or "The right answer is" not in (e.description or ""):
                 continue
