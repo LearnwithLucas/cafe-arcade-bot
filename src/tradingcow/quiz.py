@@ -129,6 +129,12 @@ class Game:
     store: object = None  # the bot's store, to remember a running quiz across restarts
     open_card: object = None  # the question card that has answer buttons right now
     task: asyncio.Task | None = None
+    private: bool = False  # test run: every message is only visible to the host
+
+    @property
+    def key(self) -> int:
+        """Where the game is kept: per channel, or per host for a private test run."""
+        return -self.host_id if self.private else self.channel_id
 
     @property
     def total(self) -> int:
@@ -158,12 +164,16 @@ class Poster:
     """Posts in the channel; if the bot isn't allowed to (Missing Access, no Send Messages or Embed Links),
     it falls back to follow-ups on the /osrsquiz interaction, which need no channel permissions."""
 
-    def __init__(self, interaction: discord.Interaction) -> None:
+    def __init__(self, interaction: discord.Interaction, game=None) -> None:
         self.interaction = interaction
         self.channel = interaction.channel
         self.use_followup = self.channel is None
+        self.game = game
 
     async def send(self, **kwargs):
+        if self.game is not None and self.game.private:  # test run: only the host sees it
+            ix = self.game.panel_ix or self.interaction
+            return await ix.followup.send(wait=True, ephemeral=True, **kwargs)
         if not self.use_followup:
             try:
                 return await self.channel.send(**kwargs)
@@ -467,7 +477,8 @@ async def play_round(poster: Poster, game: Game) -> None:
     game.set_state("open")
     msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
     game.open_card = msg
-    await remember(game)
+    if not game.private:
+        await remember(game)
     await repost_panel(game)
 
     pending: asyncio.Task | None = None
@@ -615,7 +626,7 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
                 await game.panel_msg.edit(embed=panel_embed(game), view=None)
             except discord.HTTPException:
                 pass
-        GAMES.pop(game.channel_id, None)
+        GAMES.pop(game.key, None)
 
 
 # ------------------------------------------------------------------ picking questions
@@ -708,6 +719,8 @@ async def shutdown_quizzes(bot) -> None:
             game.task.cancel()
             await asyncio.wait([game.task], timeout=3)
         game.open_card = card
+        if game.private:  # a private test run leaves nothing in the channel
+            continue
         channel = bot.get_channel(game.channel_id)
         try:
             if game.open_card:
@@ -741,14 +754,15 @@ async def recover_after_restart(bot) -> None:
         log.warning("Quiz: could not close the quiz from before the restart", exc_info=True)
 
 
-async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool) -> None:
+async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
+                     private: bool = False) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
     # The quiz runs in whichever channel a quiz admin starts it.
     if not await is_quiz_admin(interaction):
         await interaction.response.send_message("Only quiz admins can start or run the quiz. "
                                                 "Just press the answer buttons to play!", ephemeral=True)
         return
-    running = GAMES.get(interaction.channel_id)
+    running = GAMES.get(-interaction.user.id if private else interaction.channel_id)
     if panel:
         if not running:
             await interaction.response.send_message("No quiz is running.", ephemeral=True)
@@ -777,8 +791,12 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
             "\U0001F5BC\uFE0F About a third come with a picture: name the boss, the place or the item"))
         winners = f"The top {WINNERS} with the most points"
     game.store = interaction.client.store
-    GAMES[interaction.channel_id] = game
-    await remember(game)
+    game.private = private
+    GAMES[game.key] = game
+    if private:
+        intro.title = "\U0001F9EA TEST RUN (only you can see this)  \u00b7  " + intro.title
+    else:
+        await remember(game)
     intro.add_field(name="\U0001F3C6 Prizes" if event else "\U0001F3C6 Winners", value=winners, inline=False)
     intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts",
                     inline=True)
@@ -789,7 +807,7 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
     intro.add_field(name="\U0001F501 Switching", value=f"-{SWITCH_COST} points every time you switch", inline=True)
     intro.add_field(name="\U0001F451 Totals", value="Kept secret until the podium at the end", inline=True)
     intro.set_footer(text="Waiting for the host to start the quiz..." if host else "Starting in a moment...")
-    await interaction.response.send_message(embed=intro)
+    await interaction.response.send_message(embed=intro, ephemeral=private)
     intro_msg = None
     try:
         intro_msg = await interaction.original_response()
@@ -797,7 +815,7 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
         pass
     if host:
         game.panel_ix = interaction  # the panel is posted with each question
-    task = asyncio.create_task(run_game(Poster(interaction), game, intro_msg))
+    task = asyncio.create_task(run_game(Poster(interaction, game), game, intro_msg))
     game.task = task
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
@@ -819,12 +837,18 @@ async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, p
     await start_quiz(interaction, True, 0, host, panel)
 
 
+@app_commands.command(name="brainbattletest", description="Private test run of the Brain Battle: only you see it")
+async def brainbattletest_cmd(interaction: discord.Interaction) -> None:
+    await start_quiz(interaction, True, 0, True, False, private=True)
+
+
 @app_commands.command(name="quizstop", description="Stop the quiz that is running (quiz admins)")
 async def quizstop_cmd(interaction: discord.Interaction) -> None:
     if not await is_quiz_admin(interaction):
         await interaction.response.send_message("Only quiz admins can stop the quiz.", ephemeral=True)
         return
-    running = GAMES.get(interaction.channel_id) or next(iter(GAMES.values()), None)
+    running = (GAMES.get(-interaction.user.id) or GAMES.get(interaction.channel_id)
+               or next(iter(GAMES.values()), None))
     if not running:
         await interaction.response.send_message("No quiz is running.", ephemeral=True)
         return
@@ -865,5 +889,6 @@ async def quizadmin_cmd(interaction: discord.Interaction, action: str, user: dis
 def setup_quiz(bot) -> None:
     bot.tree.add_command(osrsquiz_cmd)
     bot.tree.add_command(brainbattle_cmd)
+    bot.tree.add_command(brainbattletest_cmd)
     bot.tree.add_command(quizstop_cmd)
     bot.tree.add_command(quizadmin_cmd)
