@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 from pathlib import Path
 
 from src.config.settings import Settings
@@ -466,6 +467,12 @@ async def main() -> None:
 
     # --- Tracker (Growth with Lucas stats bot, only runs when TRACKER_DISCORD_TOKEN is set) ---
     tracker_task = asyncio.create_task(run_tracker(settings.db_path.parent))
+
+    # Render stops the old process with SIGTERM on every deploy. Turn that into a normal shutdown, so the
+    # bots close properly (TradingCow then ends a running quiz with a note instead of leaving dead buttons).
+    main_task = asyncio.current_task()
+    with contextlib.suppress(NotImplementedError, RuntimeError):
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)
 
     try:
         await discord_bot.start(settings.discord_token)

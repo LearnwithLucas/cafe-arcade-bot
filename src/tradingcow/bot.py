@@ -20,7 +20,7 @@ from discord.ext import commands, tasks
 from . import market
 from .quest_comp import QuestCompMixin
 from .sotw import SotwMixin
-from .quiz import setup_quiz
+from .quiz import recover_after_restart, setup_quiz, shutdown_quizzes
 from .events import EventsMixin, setup_events
 from .store import Store
 from .wiki import Wiki
@@ -165,6 +165,10 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
         self.backfill_task = asyncio.create_task(self.backfill())
 
     async def close(self) -> None:
+        try:  # every deploy or restart: end a running quiz with a clear note before going offline
+            await shutdown_quizzes(self)
+        except Exception:
+            log.exception("Could not stop the running quiz on shutdown")
         for loop in (self.price_loop, self.hour_loop, self.dump_loop, self.board_loop, self.guide_loop, self.qc_loop, self.sotw_loop, self.sotw_snap_loop,
                      self.events_loop):
             loop.cancel()
@@ -182,6 +186,7 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
         if not getattr(self, "_pinged", False):  # on_ready can fire again after a reconnect
             self._pinged = True
             asyncio.create_task(self.ping_test_channel())
+            asyncio.create_task(recover_after_restart(self))
 
     async def ping_test_channel(self) -> None:
         """Private start-up check: DM the bot's owner (from the Discord developer portal) instead of posting
@@ -787,7 +792,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
-        "/osrsquiz: quiz with random OSRS questions (quiz admins; host panel, top 3 win)\n/brainbattle: Santa's Christmas Brain Battle, 4 rounds with breaks (quiz admins)\n"
+        "/osrsquiz: quiz with random OSRS questions (quiz admins; host panel, top 3 win)\n/brainbattle: Santa's Christmas Brain Battle, 4 rounds with breaks (quiz admins)\n/quizstop: stop the running quiz (quiz admins)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))
     await interaction.response.send_message(embed=e, ephemeral=True)

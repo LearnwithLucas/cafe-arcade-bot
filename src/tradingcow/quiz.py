@@ -130,6 +130,9 @@ class Game:
     panel_msg: object = None  # the panel message on screen now, deleted when a new one is posted
     stages: list[tuple[str, str]] = field(default_factory=list)  # event rounds: (name, blurb); empty = no rounds
     prizes: list[str] = field(default_factory=list)  # 1st, 2nd, 3rd
+    store: object = None  # the bot's store, to remember a running quiz across restarts
+    open_card: object = None  # the question card that has answer buttons right now
+    task: asyncio.Task | None = None
 
     @property
     def total(self) -> int:
@@ -467,6 +470,8 @@ async def play_round(poster: Poster, game: Game) -> None:
     ends = game.asked_at + SECONDS
     game.set_state("open")
     msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
+    game.open_card = msg
+    await remember(game)
     await repost_panel(game)
 
     pending: asyncio.Task | None = None
@@ -489,6 +494,7 @@ async def play_round(poster: Poster, game: Game) -> None:
         await wait_any([game.lock_evt], max(0.0, ends - time.monotonic()))
 
     game.set_state("locked")
+    game.open_card = None
     if pending and not pending.done():
         pending.cancel()
     rows, wrong = score_round(game)
@@ -607,6 +613,7 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
         log.exception("OSRS quiz crashed")
     finally:
         game.set_state("done")
+        await forget(game.store)
         if game.panel_msg:
             try:
                 await game.panel_msg.edit(embed=panel_embed(game), view=None)
@@ -675,8 +682,70 @@ async def send_panel(interaction: discord.Interaction, game: Game) -> None:
             pass
 
 
-async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
-                     stop: bool) -> None:
+RUN_KEY = "quiz:running"
+RESTART_NOTE = ("\u23F9\uFE0F **The quiz was stopped because TradingCow restarted.** "
+                "A quiz admin can start a new one with /brainbattle or /osrsquiz.")
+
+
+async def remember(game: Game) -> None:
+    """Note the running quiz (channel and open card) so a restart can close it cleanly."""
+    if game.store:
+        card = getattr(game.open_card, "id", 0) or 0
+        await game.store.set(RUN_KEY, f"{game.channel_id}:{card}")
+
+
+async def forget(store) -> None:
+    if store:
+        await store.set(RUN_KEY, "")
+
+
+def stop_game(game: Game) -> None:
+    game.stopped = True
+    game.lock_evt.set(), game.next_evt.set(), game.start_evt.set()
+
+
+async def shutdown_quizzes(bot) -> None:
+    """Called when TradingCow shuts down (every deploy or restart): end running quizzes with a clear note."""
+    for game in list(GAMES.values()):
+        card = game.open_card
+        if game.task and not game.task.done():  # end the game loop at once, no more cards
+            game.task.cancel()
+            await asyncio.wait([game.task], timeout=3)
+        game.open_card = card
+        channel = bot.get_channel(game.channel_id)
+        try:
+            if game.open_card:
+                await game.open_card.edit(view=None)
+            if channel:
+                await channel.send(RESTART_NOTE)
+        except discord.HTTPException:
+            continue
+        await forget(game.store)
+    GAMES.clear()
+
+
+async def recover_after_restart(bot) -> None:
+    """On start-up: if a quiz was still running when the bot went down without a clean shutdown,
+    remove its answer buttons and post the note."""
+    raw = await bot.store.get(RUN_KEY) or ""
+    if not raw:
+        return
+    await forget(bot.store)
+    try:
+        channel_id, card_id = (int(x) for x in raw.split(":"))
+        channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+        if card_id:
+            try:
+                card = await channel.fetch_message(card_id)
+                await card.edit(view=None)
+            except discord.HTTPException:
+                pass
+        await channel.send(RESTART_NOTE)
+    except Exception:
+        log.warning("Quiz: could not close the quiz from before the restart", exc_info=True)
+
+
+async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
     if interaction.channel_id != QUIZ_CHANNEL_ID:
         await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
@@ -686,16 +755,11 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
                                                 "Just press the answer buttons to play!", ephemeral=True)
         return
     running = GAMES.get(interaction.channel_id)
-    if stop or panel:
+    if panel:
         if not running:
             await interaction.response.send_message("No quiz is running.", ephemeral=True)
             return
-        if panel:
-            await send_panel(interaction, running)
-            return
-        running.stopped = True
-        running.lock_evt.set(), running.next_evt.set(), running.start_evt.set()
-        await interaction.response.send_message("Stopping the quiz.", ephemeral=True)
+        await send_panel(interaction, running)
         return
     if running:
         await interaction.response.send_message("A quiz is already running here. Jump in!", ephemeral=True)
@@ -718,7 +782,9 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
             f"**Random OSRS questions**\n{host_line}: **{game.total} questions**, all about OSRS!\n\n"
             "\U0001F5BC\uFE0F About a third come with a picture: name the boss, the place or the item"))
         winners = f"The top {WINNERS} with the most points"
+    game.store = interaction.client.store
     GAMES[interaction.channel_id] = game
+    await remember(game)
     intro.add_field(name="\U0001F3C6 Prizes" if event else "\U0001F3C6 Winners", value=winners, inline=False)
     intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts",
                     inline=True)
@@ -738,6 +804,7 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
     if host:
         game.panel_ix = interaction  # the panel is posted with each question
     task = asyncio.create_task(run_game(Poster(interaction), game, intro_msg))
+    game.task = task
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
 
@@ -745,20 +812,30 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
 @app_commands.command(name="osrsquiz", description="Start a quiz with random OSRS questions (quiz admins)")
 @app_commands.describe(questions=f"How many questions (default {DEFAULT_COUNT}, max 25)",
                        host="You move on to each next question with a private host panel (default on)",
-                       panel="Get the host panel again for the quiz that is running",
-                       stop="Stop the quiz that is running")
+                       panel="Get the host panel again for the quiz that is running")
 async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
-                       host: bool = True, panel: bool = False, stop: bool = False) -> None:
-    await start_quiz(interaction, False, questions, host, panel, stop)
+                       host: bool = True, panel: bool = False) -> None:
+    await start_quiz(interaction, False, questions, host, panel)
 
 
 @app_commands.command(name="brainbattle", description="Start Santa's Christmas Brain Battle: 4 rounds (quiz admins)")
 @app_commands.describe(host="You move on with a private host panel (default on)",
-                       panel="Get the host panel again for the quiz that is running",
-                       stop="Stop the quiz that is running")
-async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False,
-                          stop: bool = False) -> None:
-    await start_quiz(interaction, True, 0, host, panel, stop)
+                       panel="Get the host panel again for the quiz that is running")
+async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False) -> None:
+    await start_quiz(interaction, True, 0, host, panel)
+
+
+@app_commands.command(name="quizstop", description="Stop the quiz that is running (quiz admins)")
+async def quizstop_cmd(interaction: discord.Interaction) -> None:
+    if not await is_quiz_admin(interaction):
+        await interaction.response.send_message("Only quiz admins can stop the quiz.", ephemeral=True)
+        return
+    running = GAMES.get(interaction.channel_id) or next(iter(GAMES.values()), None)
+    if not running:
+        await interaction.response.send_message("No quiz is running.", ephemeral=True)
+        return
+    stop_game(running)
+    await interaction.response.send_message("Stopping the quiz.", ephemeral=True)
 
 
 @app_commands.command(name="quizadmin", description="Owner only: add, remove or list quiz admins")
@@ -794,4 +871,5 @@ async def quizadmin_cmd(interaction: discord.Interaction, action: str, user: dis
 def setup_quiz(bot) -> None:
     bot.tree.add_command(osrsquiz_cmd)
     bot.tree.add_command(brainbattle_cmd)
+    bot.tree.add_command(quizstop_cmd)
     bot.tree.add_command(quizadmin_cmd)
