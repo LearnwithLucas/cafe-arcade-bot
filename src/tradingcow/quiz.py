@@ -22,6 +22,8 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote
 
 import discord
 from discord import app_commands
@@ -129,6 +131,7 @@ class Game:
     store: object = None  # the bot's store, to remember a running quiz across restarts
     open_card: object = None  # the question card that has answer buttons right now
     task: asyncio.Task | None = None
+    img_url: str | None = None  # Discord's own link to the open card's attached picture, for the countdown edits
     private: bool = False  # test run: every message is only visible to the host
 
     @property
@@ -228,6 +231,28 @@ def mentions(users: list[int]) -> str:
 
 # ------------------------------------------------------------------ public cards
 
+QUIZ_ASSETS = Path(__file__).parent / "assets" / "quiz"
+
+
+def local_image(url: str | None) -> Path | None:
+    """The bundled copy of a wiki picture (assets/quiz), so Discord gets it as an attachment at once
+    instead of fetching it from the wiki, which was slow during the live quiz."""
+    if not url:
+        return None
+    stem = unquote(url.rsplit("/", 1)[-1]).replace("'", "").replace(" ", "_").rsplit(".", 1)[0]
+    for ext in (".png", ".jpg"):
+        path = QUIZ_ASSETS / (stem + ext)
+        if path.exists():
+            return path
+    return None
+
+
+def picture(r: Round) -> dict:
+    """Extra send() arguments that attach the question's picture, if it is bundled."""
+    path = local_image(r.image)
+    return {"file": discord.File(path, filename="q" + path.suffix)} if path else {}
+
+
 def _card(game: Game, r: Round, color: int) -> discord.Embed:
     n = game.index + 1
     e = discord.Embed(title=f"\u2753 Question {n} of {game.total}", color=color)
@@ -236,7 +261,11 @@ def _card(game: Game, r: Round, color: int) -> discord.Embed:
     elif r.category != r.question:  # "Where is this?" already says it all
         e.set_author(name=r.category)
     if r.image:
-        e.set_image(url=r.image)
+        path = local_image(r.image)
+        if game.img_url and game.state == "open":
+            e.set_image(url=game.img_url)
+        else:
+            e.set_image(url=f"attachment://q{path.suffix}" if path else r.image)
     e.set_footer(text=f"{progress_bar(n, game.total)}  {n}/{game.total}")
     return e
 
@@ -475,8 +504,12 @@ async def play_round(poster: Poster, game: Game) -> None:
     game.asked_at = time.monotonic()
     ends = game.asked_at + SECONDS
     game.set_state("open")
-    msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
+    msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index), **picture(game.current))
     game.open_card = msg
+    try:
+        game.img_url = msg.embeds[0].image.url if msg.embeds and msg.embeds[0].image else None
+    except Exception:
+        game.img_url = None
     if not game.private:
         await remember(game)
     await repost_panel(game)
@@ -485,7 +518,7 @@ async def play_round(poster: Poster, game: Game) -> None:
 
     async def tick_edit(left: int) -> None:
         try:
-            await msg.edit(embed=open_card(game, left))
+            await msg.edit(embed=open_card(game, left))  # the attachment stays on the message
         except discord.HTTPException:
             pass
 
@@ -502,13 +535,15 @@ async def play_round(poster: Poster, game: Game) -> None:
 
     game.set_state("locked")
     game.open_card = None
+    game.img_url = None
     if pending and not pending.done():
         pending.cancel()
     rows, wrong = score_round(game)
     # Chat moves fast during an event, so the answer card is posted fresh at the bottom and the question
     # card above is removed. If posting fails, the old card is edited in place instead.
     try:
-        await poster.send(embed=answer_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none())
+        await poster.send(embed=answer_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none(),
+                          **picture(game.current))
         try:
             await msg.delete()
         except discord.HTTPException:
@@ -585,7 +620,7 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
             except discord.HTTPException:
                 pass
         if game.stages:
-            await round_intro(poster, game, 1)
+            await round_intro(poster, game, game.rounds[0].stage)
         await countdown_start(poster)
         for i in range(game.total):
             if game.stopped:
@@ -647,10 +682,12 @@ async def pick_from(store, key: str, pool: list[tuple], count: int, ident) -> li
     return picked
 
 
-def event_questions() -> list[Round]:
+def event_questions(start_round: int = 1) -> list[Round]:
     """The Brain Battle set: questions in the written order per round, answer options shuffled."""
     out = []
     for stage, (_, _, questions) in enumerate(quiz_event.ROUNDS, start=1):
+        if stage < start_round:  # restart part-way, e.g. after a crash
+            continue
         for q, a, w, img in questions:
             options = [a, *w]
             random.shuffle(options)
@@ -754,8 +791,36 @@ async def recover_after_restart(bot) -> None:
         log.warning("Quiz: could not close the quiz from before the restart", exc_info=True)
 
 
+async def carry_over(channel, before_round: int) -> tuple[dict[int, int], dict[int, int]]:
+    """Points from the answer cards already in the channel (rounds before before_round), so a Brain Battle
+    restarted with start_round keeps everyone's score. Reads back to the last rules card."""
+    import re
+    pts: dict[int, int] = {}
+    right: dict[int, int] = {}
+    pat = re.compile(r"<@!?(\d+)>\s+\*\*\+(\d+)\*\*")
+    try:
+        async for m in channel.history(limit=300):
+            if not m.author.bot or not m.embeds:
+                continue
+            e = m.embeds[0]
+            if e.title == quiz_event.TITLE:  # the rules card: this quiz started here
+                break
+            author = e.author.name if e.author else ""
+            if not (e.title or "").startswith("\u2753 Question") or "The right answer is" not in (e.description or ""):
+                continue
+            mm = re.match(r"Round (\d+):", author or "")
+            if not mm or int(mm.group(1)) >= before_round:
+                continue
+            for uid, p in pat.findall(e.description):
+                pts[int(uid)] = pts.get(int(uid), 0) + int(p)
+                right[int(uid)] = right.get(int(uid), 0) + 1
+    except Exception:
+        log.warning("Quiz: could not read earlier answer cards", exc_info=True)
+    return pts, right
+
+
 async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
-                     private: bool = False) -> None:
+                     private: bool = False, start_round: int = 1) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
     # The quiz runs in whichever channel a quiz admin starts it.
     if not await is_quiz_admin(interaction):
@@ -774,13 +839,13 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
         return
     host_line = f"Hosted by {interaction.user.mention}"
     if event:
-        game = Game(interaction.channel_id, interaction.user.id, event_questions(), host_mode=host,
+        game = Game(interaction.channel_id, interaction.user.id, event_questions(start_round), host_mode=host,
                     stages=[(name, blurb) for name, blurb, _ in quiz_event.ROUNDS], prizes=list(quiz_event.PRIZES))
         intro = discord.Embed(title=quiz_event.TITLE, color=COLOR, description=(
             f"**{quiz_event.SUBTITLE}**\n{host_line}: **{len(game.stages)} rounds, {game.total} questions**, "
             "all about OSRS and The Safespot!\n\n"
             + "\n".join(f"\U0001F384 Round {k}: {name} ({game.stage_size(k)})"
-                        for k, (name, _) in enumerate(game.stages, start=1))
+                        for k, (name, _) in enumerate(game.stages, start=1) if k >= start_round)
             + "\n\u2615 A short break after every round, with the top 3 so far"))
         winners = "  ".join(f"{MEDALS[k]} {p}" for k, p in enumerate(game.prizes))
     else:
@@ -792,6 +857,8 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
         winners = f"The top {WINNERS} with the most points"
     game.store = interaction.client.store
     game.private = private
+    if event and start_round > 1 and not private and interaction.channel is not None:
+        game.scores, game.right = await carry_over(interaction.channel, start_round)
     GAMES[game.key] = game
     if private:
         intro.title = "\U0001F9EA TEST RUN (only you can see this)  \u00b7  " + intro.title
@@ -832,9 +899,11 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
 
 @app_commands.command(name="brainbattle", description="Start Santa's Christmas Brain Battle: 4 rounds (quiz admins)")
 @app_commands.describe(host="You move on with a private host panel (default on)",
-                       panel="Get the host panel again for the quiz that is running")
-async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False) -> None:
-    await start_quiz(interaction, True, 0, host, panel)
+                       panel="Get the host panel again for the quiz that is running",
+                       start_round="Start at this round instead of round 1 (to pick up after a crash)")
+async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False,
+                          start_round: app_commands.Range[int, 1, 4] = 1) -> None:
+    await start_quiz(interaction, True, 0, host, panel, start_round=start_round)
 
 
 @app_commands.command(name="brainbattletest", description="Private test run of the Brain Battle: only you see it")
