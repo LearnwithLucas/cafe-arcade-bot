@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import discord
 from discord import app_commands
 
-from . import quiz_questions
+from . import quiz_event, quiz_questions
 from .quiz_pictures import PICTURE_QUESTIONS, category_of
 from .quiz_questions import QUESTIONS
 
@@ -104,6 +104,7 @@ class Round:
     correct: int
     image: str | None
     category: str
+    stage: int = 0  # event round number (1 to 4); 0 for a normal quiz
 
 
 @dataclass
@@ -127,6 +128,8 @@ class Game:
     changed: asyncio.Event = field(default_factory=asyncio.Event)  # set whenever state or index changes
     panel_ix: discord.Interaction | None = None  # latest host interaction; its token posts the panel (15 min)
     panel_msg: object = None  # the panel message on screen now, deleted when a new one is posted
+    stages: list[tuple[str, str]] = field(default_factory=list)  # event rounds: (name, blurb); empty = no rounds
+    prizes: list[str] = field(default_factory=list)  # 1st, 2nd, 3rd
 
     @property
     def total(self) -> int:
@@ -135,6 +138,13 @@ class Game:
     @property
     def current(self) -> Round:
         return self.rounds[self.index]
+
+    def stage_end(self, i: int) -> bool:
+        """True after the last question of an event round (not the last round)."""
+        return bool(self.stages) and i + 1 < self.total and self.rounds[i + 1].stage != self.rounds[i].stage
+
+    def stage_size(self, stage: int) -> int:
+        return sum(1 for x in self.rounds if x.stage == stage)
 
     def set_state(self, state: str) -> None:
         self.state = state
@@ -212,7 +222,9 @@ def mentions(users: list[int]) -> str:
 def _card(game: Game, r: Round, color: int) -> discord.Embed:
     n = game.index + 1
     e = discord.Embed(title=f"\u2753 Question {n} of {game.total}", color=color)
-    if r.category != r.question:  # "Where is this?" already says it all
+    if r.stage:
+        e.set_author(name=f"Round {r.stage}: {game.stages[r.stage - 1][0]}")
+    elif r.category != r.question:  # "Where is this?" already says it all
         e.set_author(name=r.category)
     if r.image:
         e.set_image(url=r.image)
@@ -301,8 +313,19 @@ def panel_embed(game: Game) -> discord.Embed:
         e.add_field(name="First question", value=f"{r0.question}\n||{LETTERS[r0.correct]}. {r0.options[r0.correct]}||",
                     inline=False)
         return e
+    if game.state == "break":
+        nxt_stage = game.rounds[game.index + 1].stage
+        e.description = (f"\u2615 Break after round {nxt_stage - 1}. The top 3 is posted.\n\n"
+                         f"Press **Start round {nxt_stage}** when everyone is back.")
+        e.add_field(name="\U0001F4CA Standings (hidden from players)", value=scoreboard(game, 10)[:1024], inline=False)
+        nr = game.rounds[game.index + 1]
+        e.add_field(name="First question of the next round",
+                    value=f"{nr.question}\n||{LETTERS[nr.correct]}. {nr.options[nr.correct]}||", inline=False)
+        return e
+    end_stage = game.stage_end(game.index)
     status = {"starting": "\u23F3 Starting soon", "open": "\U0001F7E2 Answers open, time is running",
               "revealed": "\u2705 Answer shown. Press **Show winners** when you're ready" if last
+              else f"\u2705 Answer shown. Press **End round {r.stage}** for the break" if end_stage
               else "\u2705 Answer shown. Press **Next question** when you're ready"}.get(game.state, "")
     e.description = (f"**Question {game.index + 1} of {game.total}**  \u00b7  {r.category}\n{r.question}\n"
                      f"Answer: ||**{LETTERS[r.correct]}. {r.options[r.correct]}**||\n\n{status}")
@@ -320,13 +343,15 @@ class HostPanel(discord.ui.View):
         super().__init__(timeout=None)
         self.game = game
         last = game.index + 1 >= game.total
-        if game.state == "lobby":
-            nxt = discord.ui.Button(label="Start quiz", emoji="\u25B6\uFE0F", style=discord.ButtonStyle.success)
+        if game.state in ("lobby", "break"):
+            label = "Start quiz" if game.state == "lobby" else f"Start round {game.rounds[game.index + 1].stage}"
+            nxt = discord.ui.Button(label=label, emoji="\u25B6\uFE0F", style=discord.ButtonStyle.success)
             nxt.callback = self._start
         else:
-            nxt = discord.ui.Button(label="Show winners" if last else "Next question",
-                                    emoji="\U0001F3C6" if last else "\u27A1\uFE0F", style=discord.ButtonStyle.success,
-                                    disabled=game.state != "revealed")
+            end_stage = game.stage_end(game.index)
+            label = "Show winners" if last else f"End round {game.current.stage}" if end_stage else "Next question"
+            nxt = discord.ui.Button(label=label, emoji="\U0001F3C6" if last else "\u2615" if end_stage else "\u27A1\uFE0F",
+                                    style=discord.ButtonStyle.success, disabled=game.state != "revealed")
             nxt.callback = self._next
         stop = discord.ui.Button(label="Stop quiz", emoji="\u23F9\uFE0F", style=discord.ButtonStyle.danger,
                                  disabled=game.state == "done")
@@ -388,11 +413,11 @@ async def wait_any(events: list[asyncio.Event], timeout: float) -> None:
 
 async def countdown_start(poster: Poster) -> None:
     """A fresh 3, 2, 1 message at the bottom, so nobody misses the start."""
-    e = discord.Embed(title="\u2694\uFE0F The OSRS quiz starts in 3...", color=COLOR)
+    e = discord.Embed(title="\u2694\uFE0F Starting in 3...", color=COLOR)
     msg = await poster.send(embed=e)
     for k in (2, 1):
         await asyncio.sleep(1)
-        e.title = f"\u2694\uFE0F The OSRS quiz starts in {k}..."
+        e.title = f"\u2694\uFE0F Starting in {k}..."
         try:
             await msg.edit(embed=e)
         except discord.HTTPException:
@@ -481,6 +506,25 @@ async def play_round(poster: Poster, game: Game) -> None:
     await repost_panel(game)
 
 
+async def round_intro(poster: Poster, game: Game, stage: int) -> None:
+    name, blurb = game.stages[stage - 1]
+    e = discord.Embed(title=f"\U0001F384 Round {stage} of {len(game.stages)}: {name}", color=COLOR,
+                      description=f"{blurb}\n\n**{game.stage_size(stage)} questions**")
+    await poster.send(embed=e)
+    await asyncio.sleep(3)
+
+
+async def break_card(poster: Poster, game: Game) -> None:
+    """Between rounds: only the top 3 names, no points, so the race stays exciting."""
+    stage = game.current.stage
+    places = podium(game)
+    top = "\n".join(f"{MEDALS[place - 1]} {mentions(users)}" for place, users, _ in places) or "Nobody has scored yet!"
+    e = discord.Embed(title=f"\u2615 Break time! Round {stage} is done", color=COLOR,
+                      description=f"**Top 3 so far**\n{top}\n\nPoints stay secret until the end. "
+                                  f"Round {stage + 1} starts when the host is ready.")
+    await poster.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def reveal_winners(poster: Poster, game: Game) -> None:
     places = podium(game)
     if not places:
@@ -492,15 +536,19 @@ async def reveal_winners(poster: Poster, game: Game) -> None:
         description=f"All {game.total} questions done. Time for the winners... \U0001F941"))
     await asyncio.sleep(4)
     for place, users, pts in sorted(places, reverse=True):  # third place first
+        prize = f"\n\U0001F4B0 Wins **{game.prizes[place - 1]}**" if place <= len(game.prizes) else ""
         e = discord.Embed(title=f"{MEDALS[place - 1]} {PLACE_NAMES[place - 1]}", color=COLOR,
-                          description=f"## {mentions(users)}\n**{pts} points**")
+                          description=f"## {mentions(users)}\n**{pts} points**{prize}")
         await poster.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
         await asyncio.sleep(4)
     final = discord.Embed(title="\U0001F4CA Final scores", color=COLOR, description=scoreboard(game, 15)[:4000])
     final.set_footer(text="Play again with /osrsquiz")
     await poster.send(embed=final)
-    lines = [f"{MEDALS[place - 1]} {mentions(users)} ({pts} points)" for place, users, pts in places]
-    await poster.send(content="\U0001F389\U0001F451 Big shoutout to our OSRS quiz winners!\n" + "\n".join(lines)
+    lines = [f"{MEDALS[place - 1]} {mentions(users)} ({pts} points)"
+             + (f" wins **{game.prizes[place - 1]}**" if place <= len(game.prizes) else "")
+             for place, users, pts in places]
+    who = "Santa's Christmas Brain Battle" if game.stages else "OSRS quiz"
+    await poster.send(content=f"\U0001F389\U0001F451 Big shoutout to our {who} winners!\n" + "\n".join(lines)
                               + "\nGG everyone \U0001F44F",
                       allowed_mentions=discord.AllowedMentions(users=True))
 
@@ -523,6 +571,8 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
                 await intro_msg.edit(embed=e)
             except discord.HTTPException:
                 pass
+        if game.stages:
+            await round_intro(poster, game, 1)
         await countdown_start(poster)
         for i in range(game.total):
             if game.stopped:
@@ -535,6 +585,18 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
                 await wait_any([game.next_evt], HOST_TIMEOUT)
             elif i + 1 < game.total:
                 await asyncio.sleep(PAUSE)
+            if game.stopped:
+                break
+            if game.stage_end(i):  # break between event rounds: top 3 only, host starts the next round
+                await break_card(poster, game)
+                game.start_evt.clear()
+                game.set_state("break")
+                await repost_panel(game)
+                await wait_any([game.start_evt], LOBBY_TIMEOUT if game.host_mode else PAUSE * 4)
+                if game.stopped:
+                    break
+                await round_intro(poster, game, game.rounds[i + 1].stage)
+                await countdown_start(poster)
         if game.stopped:
             end = discord.Embed(title="\u23F9\uFE0F Quiz stopped", color=COLOR, description=(
                 f"Stopped after {game.index + 1} of {game.total} questions.\n\n**Scores**\n" + scoreboard(game, 15)))
@@ -571,6 +633,17 @@ async def pick_from(store, key: str, pool: list[tuple], count: int, ident) -> li
     return picked
 
 
+def event_questions() -> list[Round]:
+    """The Brain Battle set: questions in the written order per round, answer options shuffled."""
+    out = []
+    for stage, (_, _, questions) in enumerate(quiz_event.ROUNDS, start=1):
+        for q, a, w, img in questions:
+            options = [a, *w]
+            random.shuffle(options)
+            out.append(Round(q, options, options.index(a), img, f"Round {stage}", stage))
+    return out
+
+
 async def pick_questions(store, count: int) -> list[Round]:
     """Text questions with about a third picture questions (boss, place, item) mixed in, options shuffled."""
     n_pics = min(len(PICTURE_QUESTIONS), round(count * PICTURE_SHARE))
@@ -603,11 +676,15 @@ async def send_panel(interaction: discord.Interaction, game: Game) -> None:
 
 
 @app_commands.command(name="osrsquiz", description="Start an OSRS quiz: multiple choice, the host moves it on")
-@app_commands.describe(questions=f"How many questions (default {DEFAULT_COUNT}, max 25)",
+@app_commands.describe(quiz="Which quiz (default: tonight's Brain Battle)",
+                       questions=f"Random quiz only: how many questions (default {DEFAULT_COUNT}, max 25)",
                        host="You move on to each next question with a private host panel (default on)",
                        panel="Get the host panel again for the quiz that is running",
                        stop="Stop the quiz that is running")
-async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
+@app_commands.choices(quiz=[app_commands.Choice(name="Santa's Christmas Brain Battle (4 rounds)", value="event"),
+                            app_commands.Choice(name="Random OSRS questions", value="random")])
+async def osrsquiz_cmd(interaction: discord.Interaction, quiz: str = "event",
+                       questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
                        host: bool = True, panel: bool = False, stop: bool = False) -> None:
     if interaction.channel_id != QUIZ_CHANNEL_ID:
         await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
@@ -634,20 +711,33 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     if running:
         await interaction.response.send_message("A quiz is already running here. Jump in!", ephemeral=True)
         return
-    game = Game(interaction.channel_id, interaction.user.id, await pick_questions(interaction.client.store, questions),
-                host_mode=host)
+    if quiz == "event":
+        game = Game(interaction.channel_id, interaction.user.id, event_questions(), host_mode=host,
+                    stages=[(name, blurb) for name, blurb, _ in quiz_event.ROUNDS], prizes=list(quiz_event.PRIZES))
+        intro = discord.Embed(title=quiz_event.TITLE, color=0xC0392B, description=(
+            f"**{quiz_event.SUBTITLE}**\nHosted by {interaction.user.mention}: **{len(game.stages)} rounds, "
+            f"{game.total} questions**, all about OSRS and The Safespot!\n\n"
+            + "\n".join(f"\U0001F384 Round {k}: {name} ({game.stage_size(k)})"
+                        for k, (name, _) in enumerate(game.stages, start=1))
+            + "\n\u2615 A short break after every round, with the top 3 so far"))
+        intro.add_field(name="\U0001F3C6 Prizes", inline=False, value="  ".join(
+            f"{MEDALS[k]} {p}" for k, p in enumerate(game.prizes)))
+    else:
+        game = Game(interaction.channel_id, interaction.user.id, await pick_questions(interaction.client.store, questions),
+                    host_mode=host)
+        intro = discord.Embed(
+            title="\u2694\uFE0F OSRS Quiz",
+            description=f"{interaction.user.mention} is hosting a quiz with **{game.total} questions**!",
+            color=COLOR)
     GAMES[interaction.channel_id] = game
-    intro = discord.Embed(
-        title="\u2694\uFE0F OSRS Quiz",
-        description=f"{interaction.user.mention} is hosting a quiz with **{game.total} questions**!",
-        color=COLOR)
     intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts", inline=True)
     intro.add_field(name="\u23F3 Time", value=f"{SECONDS} seconds per question", inline=True)
     intro.add_field(name="\U0001F3C6 Points", value="Right answer: 10 + up to 20 for speed. Fastest three get +5, +3, +1", inline=True)
     intro.add_field(name="\U0001F525 Streaks", value=f"{STREAK_AT} right in a row: +{STREAK_BONUS} per answer", inline=True)
     intro.add_field(name="\U0001F501 Switching", value=f"-{SWITCH_COST} points every time you switch", inline=True)
-    intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Name the boss, the place or the item", inline=True)
-    intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
+    if not game.stages:
+        intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Name the boss, the place or the item", inline=True)
+        intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
     intro.set_footer(text="Waiting for the host to start the quiz..." if host else "Starting in a moment...")
     await interaction.response.send_message(embed=intro)
     intro_msg = None
