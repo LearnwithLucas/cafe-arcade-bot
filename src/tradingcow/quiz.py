@@ -2,7 +2,7 @@
 
 Flow per question: the card counts down for 20 seconds while people answer with the A to D buttons. Players
 can switch answers; only the last one counts and every switch costs points. When time is up the card shows
-only the right answer and a separate results card lists who got it right, fastest first. Totals stay
+the right answer and who got it right, fastest first, on the same card. Totals stay
 hidden from players until the podium; the host sees them in the host panel.
 In host mode (the default) the host moves on with a private host panel, which is reposted at the bottom
 after every question so it never scrolls away. With host off the quiz moves on by itself.
@@ -218,24 +218,18 @@ def open_card(game: Game, left: int) -> discord.Embed:
     return e
 
 
-def answer_card(game: Game) -> discord.Embed:
-    """After time is up: the question with only the right answer left."""
+def answer_card(game: Game, rows: list[str], wrong: int) -> discord.Embed:
+    """After time is up the same card shows the right answer and who got it, fastest first. Running totals
+    stay hidden until the podium, to keep it exciting."""
     r = game.current
     e = _card(game, r, GREEN)
-    e.description = f"### {r.question}\n\n\u2705  **{LETTERS[r.correct]}. {r.options[r.correct]}**"
-    return e
-
-
-def results_card(game: Game, rows: list[str], wrong: int) -> discord.Embed:
-    """Per-question results only. The running total stays hidden until the podium, to keep it exciting."""
-    r = game.current
-    e = discord.Embed(title=f"\U0001F3AF Question {game.index + 1} results", color=GREEN)
-    e.description = (f"The right answer is **{LETTERS[r.correct]}. {r.options[r.correct]}**\n\n"
+    e.description = (f"### {r.question}\n\n\u2705 The right answer is **{LETTERS[r.correct]}. {r.options[r.correct]}**\n\n"
                      + ("**Got it right, fastest first**\n" + "\n".join(rows) if rows else "Nobody got this one!"))
     if wrong:
         e.description += f"\n\n\u274C {wrong} got it wrong"
+    e.description = e.description[:4096]
     if not game.host_mode and game.index + 1 < game.total:
-        e.set_footer(text=f"Next question in {PAUSE} seconds")
+        e.set_footer(text=f"{e.footer.text}  \u00b7  Next question in {PAUSE} seconds")
     return e
 
 
@@ -426,8 +420,7 @@ async def play_round(poster: Poster, game: Game) -> None:
 
     game.set_state("locked")
     rows, wrong = score_round(game)
-    await msg.edit(embed=answer_card(game), view=None)
-    await poster.send(embed=results_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none())
+    await msg.edit(embed=answer_card(game, rows, wrong), view=None)
     game.set_state("revealed")
     await repost_panel(game)
 
