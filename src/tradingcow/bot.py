@@ -22,8 +22,6 @@ from .quest_comp import QuestCompMixin
 from .sotw import SotwMixin
 from .quiz import setup_quiz
 from .events import EventsMixin, setup_events
-from .grind import GrindMixin, setup_grind
-from .bingo import setup_bingo
 from .store import Store
 from .wiki import Wiki
 
@@ -110,7 +108,7 @@ def parse_gp(text: str) -> int | None:
     return int(float(m.group(1)) * mult)
 
 
-class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bot):
+class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, commands.Bot):
     def __init__(self, db_path: Path, guild_ids: list[int], alert_channel_id: int | None, dump_min_drop: float) -> None:
         intents = discord.Intents.default()
         # Nothing needs these since /randomburn was removed. TC_PRESENCE_INTENT=1 turns them back on
@@ -141,15 +139,11 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bo
         self.tree.add_command(watch_group)
         for cmd in (price_cmd, flips_cmd, alch_cmd, dumps_cmd, skill_cmd, channel_cmd, channels_cmd, guide_cmd, help_cmd):
             self.tree.add_command(cmd)
-        if os.getenv("QC_ENABLED", "0") == "1":
-            await self.qc_setup()  # quest competition: /quest, /qp_settings and its loop
-        else:
-            await self.qc_archive_setup()  # archived after the November 2026 competition; set QC_ENABLED=1 to revive
+        # Quest competition is archived (November 2026): no commands, no loop. This keeps its data, the admin
+        # list Skill of the Week uses, and polite answers on old buttons.
+        await self.qc_archive_setup()
         setup_quiz(self)  # /osrsquiz
         setup_events(self)  # scheduled clan event announcements (events.py)
-        setup_grind(self)  # /grind: XP race for clan events (grind.py)
-        if os.getenv("BINGO_ENABLED", "0") == "1":  # bingo is parked; the test channel is used for SOTW now
-            await setup_bingo(self)  # /bingo_submit, /bingo_settings
         if os.getenv("SOTW_ENABLED", "0") == "1":
             await self.sotw_setup()  # Skill of the Week from Wise Old Man: /sotw_settings and its loops
         else:
@@ -172,13 +166,11 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bo
 
     async def close(self) -> None:
         for loop in (self.price_loop, self.hour_loop, self.dump_loop, self.board_loop, self.guide_loop, self.qc_loop, self.sotw_loop, self.sotw_snap_loop,
-                     self.events_loop, self.grind_loop):
+                     self.events_loop):
             loop.cancel()
         if self.backfill_task:
             self.backfill_task.cancel()
         await self.wiki.close()
-        if hasattr(self, "_grind_hs"):
-            await self._grind_hs.close()
         if hasattr(self, "wom"):  # only exists while Skill of the Week is on
             await self.wom.close()
             await self.sotw_tracker.close()
@@ -190,8 +182,6 @@ class TradingCow(QuestCompMixin, SotwMixin, EventsMixin, GrindMixin, commands.Bo
         if not getattr(self, "_pinged", False):  # on_ready can fire again after a reconnect
             self._pinged = True
             asyncio.create_task(self.ping_test_channel())
-            if hasattr(self, "bingo_refresh"):
-                asyncio.create_task(self.bingo_refresh())
 
     async def ping_test_channel(self) -> None:
         """Private start-up check: DM the bot's owner (from the Discord developer portal) instead of posting
@@ -797,7 +787,6 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "/watch add, list, remove: price alerts (posted in the general channel)\n"
         "/tc_channel, /tc_channels: where automatic posts go\n"
         "/tc_guide: repost the flip and dump boards at the bottom of their channels\n"
-        "/grind start, status, finish, cancel: XP race for the whole clan (admins)\n"
         "/osrsquiz: start an OSRS quiz (quiz admins only; 15 questions, pictures, host panel, top 3 win)\n"
         "Clan event announcements post on their own at the time set in events.py.\n\n"
         "Prices come from the OSRS Wiki. The bot never touches your account."))

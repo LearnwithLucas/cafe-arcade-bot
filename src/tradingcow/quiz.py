@@ -56,6 +56,7 @@ async def quiz_admins(store) -> set[int]:
 async def is_quiz_admin(interaction: discord.Interaction) -> bool:
     return interaction.user.id in await quiz_admins(interaction.client.store)
 PAUSE = 5  # host off: seconds between the reveal and the next question
+LOBBY_TIMEOUT = 3600  # host mode: the quiz waits up to an hour for the host to press Start
 HOST_TIMEOUT = 300  # host on: reveal or move on by itself if the host does nothing for 5 minutes
 STREAK_AT, STREAK_BONUS = 3, 5
 BASE, SPEED = 10, 20  # right answer: BASE plus up to SPEED for answering fast
@@ -113,7 +114,7 @@ class Game:
     host_mode: bool = True
     stopped: bool = False
     index: int = 0  # current round, 0-based
-    state: str = "starting"  # starting, open, locked, revealed, done
+    state: str = "lobby"  # lobby, starting, open, locked, revealed, done
     scores: dict[int, int] = field(default_factory=dict)
     right: dict[int, int] = field(default_factory=dict)
     streak: dict[int, int] = field(default_factory=dict)
@@ -122,6 +123,7 @@ class Game:
     asked_at: float = 0.0
     lock_evt: asyncio.Event = field(default_factory=asyncio.Event)
     next_evt: asyncio.Event = field(default_factory=asyncio.Event)
+    start_evt: asyncio.Event = field(default_factory=asyncio.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)  # set whenever state or index changes
     panel_ix: discord.Interaction | None = None  # latest host interaction; its token posts the panel (15 min)
     panel_msg: object = None  # the panel message on screen now, deleted when a new one is posted
@@ -292,6 +294,13 @@ def panel_embed(game: Game) -> discord.Embed:
         return e
     r = game.current
     last = game.index + 1 >= game.total
+    if game.state == "lobby":
+        e.description = ("The rules are posted. Nothing has started yet.\n\n"
+                         "Press **Start quiz** when everyone is in the channel.")
+        r0 = game.rounds[0]
+        e.add_field(name="First question", value=f"{r0.question}\n||{LETTERS[r0.correct]}. {r0.options[r0.correct]}||",
+                    inline=False)
+        return e
     status = {"starting": "\u23F3 Starting soon", "open": "\U0001F7E2 Answers open, time is running",
               "revealed": "\u2705 Answer shown. Press **Show winners** when you're ready" if last
               else "\u2705 Answer shown. Press **Next question** when you're ready"}.get(game.state, "")
@@ -311,10 +320,14 @@ class HostPanel(discord.ui.View):
         super().__init__(timeout=None)
         self.game = game
         last = game.index + 1 >= game.total
-        nxt = discord.ui.Button(label="Show winners" if last else "Next question",
-                                emoji="\U0001F3C6" if last else "\u27A1\uFE0F", style=discord.ButtonStyle.success,
-                                disabled=game.state != "revealed")
-        nxt.callback = self._next
+        if game.state == "lobby":
+            nxt = discord.ui.Button(label="Start quiz", emoji="\u25B6\uFE0F", style=discord.ButtonStyle.success)
+            nxt.callback = self._start
+        else:
+            nxt = discord.ui.Button(label="Show winners" if last else "Next question",
+                                    emoji="\U0001F3C6" if last else "\u27A1\uFE0F", style=discord.ButtonStyle.success,
+                                    disabled=game.state != "revealed")
+            nxt.callback = self._next
         stop = discord.ui.Button(label="Stop quiz", emoji="\u23F9\uFE0F", style=discord.ButtonStyle.danger,
                                  disabled=game.state == "done")
         stop.callback = self._stop
@@ -329,6 +342,10 @@ class HostPanel(discord.ui.View):
         self.game.panel_ix = interaction  # fresh token for the next reposts
         return True
 
+    async def _start(self, interaction: discord.Interaction) -> None:
+        if await self._guard(interaction):
+            self.game.start_evt.set()
+
     async def _next(self, interaction: discord.Interaction) -> None:
         if await self._guard(interaction):
             self.game.next_evt.set()
@@ -337,7 +354,7 @@ class HostPanel(discord.ui.View):
         if await self._guard(interaction):
             g = self.game
             g.stopped = True
-            g.lock_evt.set(), g.next_evt.set()
+            g.lock_evt.set(), g.next_evt.set(), g.start_evt.set()
 
 
 async def repost_panel(game: Game) -> None:
@@ -369,16 +386,23 @@ async def wait_any(events: list[asyncio.Event], timeout: float) -> None:
             w.cancel()
 
 
-async def countdown_start(game: Game, intro_msg) -> None:
-    for k in (3, 2, 1):
+async def countdown_start(poster: Poster) -> None:
+    """A fresh 3, 2, 1 message at the bottom, so nobody misses the start."""
+    e = discord.Embed(title="\u2694\uFE0F The OSRS quiz starts in 3...", color=COLOR)
+    msg = await poster.send(embed=e)
+    for k in (2, 1):
+        await asyncio.sleep(1)
+        e.title = f"\u2694\uFE0F The OSRS quiz starts in {k}..."
         try:
-            if intro_msg and intro_msg.embeds:
-                e = intro_msg.embeds[0]
-                e.set_footer(text=f"Starting in {k}...")
-                await intro_msg.edit(embed=e)
+            await msg.edit(embed=e)
         except discord.HTTPException:
             pass
-        await asyncio.sleep(1)
+    await asyncio.sleep(1)
+    e.title = "\u2694\uFE0F GO!"
+    try:
+        await msg.edit(embed=e)
+    except discord.HTTPException:
+        pass
 
 
 def score_round(game: Game) -> tuple[list[str], int]:
@@ -483,7 +507,23 @@ async def reveal_winners(poster: Poster, game: Game) -> None:
 
 async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
     try:
-        await countdown_start(game, intro_msg)
+        if game.host_mode:  # lobby: rules are up, the host starts it from the panel
+            game.set_state("lobby")
+            await repost_panel(game)
+            await wait_any([game.start_evt], LOBBY_TIMEOUT)
+            if game.stopped or not game.start_evt.is_set():
+                await poster.send(embed=discord.Embed(title="\u23F9\uFE0F Quiz cancelled", color=COLOR,
+                                                      description="The host closed the quiz before it started."))
+                return
+        game.set_state("starting")
+        if intro_msg and intro_msg.embeds:
+            e = intro_msg.embeds[0]
+            e.set_footer(text="Started! Scroll down to play.")
+            try:
+                await intro_msg.edit(embed=e)
+            except discord.HTTPException:
+                pass
+        await countdown_start(poster)
         for i in range(game.total):
             if game.stopped:
                 break
@@ -588,7 +628,7 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
             await send_panel(interaction, running)
             return
         running.stopped = True
-        running.lock_evt.set(), running.next_evt.set()
+        running.lock_evt.set(), running.next_evt.set(), running.start_evt.set()
         await interaction.response.send_message("Stopping the quiz.", ephemeral=True)
         return
     if running:
@@ -608,7 +648,7 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     intro.add_field(name="\U0001F501 Switching", value=f"-{SWITCH_COST} points every time you switch", inline=True)
     intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Name the boss, the place or the item", inline=True)
     intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
-    intro.set_footer(text="Get ready...")
+    intro.set_footer(text="Waiting for the host to start the quiz..." if host else "Starting in a moment...")
     await interaction.response.send_message(embed=intro)
     intro_msg = None
     try:

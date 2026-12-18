@@ -1447,16 +1447,6 @@ class QuestCompMixin:
         await self.qc.setup()
         self.add_view(ArchivedView())
 
-    async def qc_setup(self) -> None:
-        self.qc = QCStore(self.store)
-        await self.qc.setup()
-        self.add_view(QPView())
-        self.add_view(LegacyView())
-        self.add_view(LegacyRulesView())
-        self.tree.add_command(quest_cmd)
-        self.tree.add_command(qp_settings_cmd)
-        self.qc_loop.start()
-
     def qc_refresh_soon(self) -> None:
         """Update the board in the background, so buttons answer Discord within its 3 seconds."""
         self._qc_dirty = True
