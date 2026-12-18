@@ -22,6 +22,8 @@ import logging
 import random
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote
 
 import discord
 from discord import app_commands
@@ -129,6 +131,7 @@ class Game:
     store: object = None  # the bot's store, to remember a running quiz across restarts
     open_card: object = None  # the question card that has answer buttons right now
     task: asyncio.Task | None = None
+    img_url: str | None = None  # Discord's own link to the open card's attached picture, for the countdown edits
     private: bool = False  # test run: every message is only visible to the host
 
     @property
@@ -228,6 +231,28 @@ def mentions(users: list[int]) -> str:
 
 # ------------------------------------------------------------------ public cards
 
+QUIZ_ASSETS = Path(__file__).parent / "assets" / "quiz"
+
+
+def local_image(url: str | None) -> Path | None:
+    """The bundled copy of a wiki picture (assets/quiz), so Discord gets it as an attachment at once
+    instead of fetching it from the wiki, which was slow during the live quiz."""
+    if not url:
+        return None
+    stem = unquote(url.rsplit("/", 1)[-1]).replace("'", "").replace(" ", "_").rsplit(".", 1)[0]
+    for ext in (".png", ".jpg"):
+        path = QUIZ_ASSETS / (stem + ext)
+        if path.exists():
+            return path
+    return None
+
+
+def picture(r: Round) -> dict:
+    """Extra send() arguments that attach the question's picture, if it is bundled."""
+    path = local_image(r.image)
+    return {"file": discord.File(path, filename="q" + path.suffix)} if path else {}
+
+
 def _card(game: Game, r: Round, color: int) -> discord.Embed:
     n = game.index + 1
     e = discord.Embed(title=f"\u2753 Question {n} of {game.total}", color=color)
@@ -236,7 +261,11 @@ def _card(game: Game, r: Round, color: int) -> discord.Embed:
     elif r.category != r.question:  # "Where is this?" already says it all
         e.set_author(name=r.category)
     if r.image:
-        e.set_image(url=r.image)
+        path = local_image(r.image)
+        if game.img_url and game.state == "open":
+            e.set_image(url=game.img_url)
+        else:
+            e.set_image(url=f"attachment://q{path.suffix}" if path else r.image)
     e.set_footer(text=f"{progress_bar(n, game.total)}  {n}/{game.total}")
     return e
 
@@ -475,8 +504,12 @@ async def play_round(poster: Poster, game: Game) -> None:
     game.asked_at = time.monotonic()
     ends = game.asked_at + SECONDS
     game.set_state("open")
-    msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
+    msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index), **picture(game.current))
     game.open_card = msg
+    try:
+        game.img_url = msg.embeds[0].image.url if msg.embeds and msg.embeds[0].image else None
+    except Exception:
+        game.img_url = None
     if not game.private:
         await remember(game)
     await repost_panel(game)
@@ -485,7 +518,7 @@ async def play_round(poster: Poster, game: Game) -> None:
 
     async def tick_edit(left: int) -> None:
         try:
-            await msg.edit(embed=open_card(game, left))
+            await msg.edit(embed=open_card(game, left))  # the attachment stays on the message
         except discord.HTTPException:
             pass
 
@@ -502,13 +535,15 @@ async def play_round(poster: Poster, game: Game) -> None:
 
     game.set_state("locked")
     game.open_card = None
+    game.img_url = None
     if pending and not pending.done():
         pending.cancel()
     rows, wrong = score_round(game)
     # Chat moves fast during an event, so the answer card is posted fresh at the bottom and the question
     # card above is removed. If posting fails, the old card is edited in place instead.
     try:
-        await poster.send(embed=answer_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none())
+        await poster.send(embed=answer_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none(),
+                          **picture(game.current))
         try:
             await msg.delete()
         except discord.HTTPException:
