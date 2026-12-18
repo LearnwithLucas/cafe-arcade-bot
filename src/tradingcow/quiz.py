@@ -791,6 +791,34 @@ async def recover_after_restart(bot) -> None:
         log.warning("Quiz: could not close the quiz from before the restart", exc_info=True)
 
 
+async def carry_over(channel, before_round: int) -> tuple[dict[int, int], dict[int, int]]:
+    """Points from the answer cards already in the channel (rounds before before_round), so a Brain Battle
+    restarted with start_round keeps everyone's score. Reads back to the last rules card."""
+    import re
+    pts: dict[int, int] = {}
+    right: dict[int, int] = {}
+    pat = re.compile(r"<@!?(\d+)>\s+\*\*\+(\d+)\*\*")
+    try:
+        async for m in channel.history(limit=300):
+            if not m.author.bot or not m.embeds:
+                continue
+            e = m.embeds[0]
+            if e.title == quiz_event.TITLE:  # the rules card: this quiz started here
+                break
+            author = e.author.name if e.author else ""
+            if not (e.title or "").startswith("\u2753 Question") or "The right answer is" not in (e.description or ""):
+                continue
+            mm = re.match(r"Round (\d+):", author or "")
+            if not mm or int(mm.group(1)) >= before_round:
+                continue
+            for uid, p in pat.findall(e.description):
+                pts[int(uid)] = pts.get(int(uid), 0) + int(p)
+                right[int(uid)] = right.get(int(uid), 0) + 1
+    except Exception:
+        log.warning("Quiz: could not read earlier answer cards", exc_info=True)
+    return pts, right
+
+
 async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
                      private: bool = False, start_round: int = 1) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
@@ -829,6 +857,8 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
         winners = f"The top {WINNERS} with the most points"
     game.store = interaction.client.store
     game.private = private
+    if event and start_round > 1 and not private and interaction.channel is not None:
+        game.scores, game.right = await carry_over(interaction.channel, start_round)
     GAMES[game.key] = game
     if private:
         intro.title = "\U0001F9EA TEST RUN (only you can see this)  \u00b7  " + intro.title
