@@ -675,17 +675,9 @@ async def send_panel(interaction: discord.Interaction, game: Game) -> None:
             pass
 
 
-@app_commands.command(name="osrsquiz", description="Start an OSRS quiz: multiple choice, the host moves it on")
-@app_commands.describe(quiz="Which quiz (default: tonight's Brain Battle)",
-                       questions=f"Random quiz only: how many questions (default {DEFAULT_COUNT}, max 25)",
-                       host="You move on to each next question with a private host panel (default on)",
-                       panel="Get the host panel again for the quiz that is running",
-                       stop="Stop the quiz that is running")
-@app_commands.choices(quiz=[app_commands.Choice(name="Santa's Christmas Brain Battle (4 rounds)", value="event"),
-                            app_commands.Choice(name="Random OSRS questions", value="random")])
-async def osrsquiz_cmd(interaction: discord.Interaction, quiz: str = "event",
-                       questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
-                       host: bool = True, panel: bool = False, stop: bool = False) -> None:
+async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
+                     stop: bool) -> None:
+    """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
     if interaction.channel_id != QUIZ_CHANNEL_ID:
         await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
         return
@@ -698,9 +690,6 @@ async def osrsquiz_cmd(interaction: discord.Interaction, quiz: str = "event",
         if not running:
             await interaction.response.send_message("No quiz is running.", ephemeral=True)
             return
-        if interaction.user.id != running.host_id and not await is_quiz_admin(interaction):
-            await interaction.response.send_message("Only the quiz host can do that.", ephemeral=True)
-            return
         if panel:
             await send_panel(interaction, running)
             return
@@ -711,33 +700,34 @@ async def osrsquiz_cmd(interaction: discord.Interaction, quiz: str = "event",
     if running:
         await interaction.response.send_message("A quiz is already running here. Jump in!", ephemeral=True)
         return
-    if quiz == "event":
+    host_line = f"Hosted by {interaction.user.mention}"
+    if event:
         game = Game(interaction.channel_id, interaction.user.id, event_questions(), host_mode=host,
                     stages=[(name, blurb) for name, blurb, _ in quiz_event.ROUNDS], prizes=list(quiz_event.PRIZES))
-        intro = discord.Embed(title=quiz_event.TITLE, color=0xC0392B, description=(
-            f"**{quiz_event.SUBTITLE}**\nHosted by {interaction.user.mention}: **{len(game.stages)} rounds, "
-            f"{game.total} questions**, all about OSRS and The Safespot!\n\n"
+        intro = discord.Embed(title=quiz_event.TITLE, color=COLOR, description=(
+            f"**{quiz_event.SUBTITLE}**\n{host_line}: **{len(game.stages)} rounds, {game.total} questions**, "
+            "all about OSRS and The Safespot!\n\n"
             + "\n".join(f"\U0001F384 Round {k}: {name} ({game.stage_size(k)})"
                         for k, (name, _) in enumerate(game.stages, start=1))
             + "\n\u2615 A short break after every round, with the top 3 so far"))
-        intro.add_field(name="\U0001F3C6 Prizes", inline=False, value="  ".join(
-            f"{MEDALS[k]} {p}" for k, p in enumerate(game.prizes)))
+        winners = "  ".join(f"{MEDALS[k]} {p}" for k, p in enumerate(game.prizes))
     else:
         game = Game(interaction.channel_id, interaction.user.id, await pick_questions(interaction.client.store, questions),
                     host_mode=host)
-        intro = discord.Embed(
-            title="\u2694\uFE0F OSRS Quiz",
-            description=f"{interaction.user.mention} is hosting a quiz with **{game.total} questions**!",
-            color=COLOR)
+        intro = discord.Embed(title="\u2694\uFE0F OSRS Quiz", color=COLOR, description=(
+            f"**Random OSRS questions**\n{host_line}: **{game.total} questions**, all about OSRS!\n\n"
+            "\U0001F5BC\uFE0F About a third come with a picture: name the boss, the place or the item"))
+        winners = f"The top {WINNERS} with the most points"
     GAMES[interaction.channel_id] = game
-    intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts", inline=True)
+    intro.add_field(name="\U0001F3C6 Prizes" if event else "\U0001F3C6 Winners", value=winners, inline=False)
+    intro.add_field(name="\U0001F4DD How to play", value="Press A, B, C or D. You can switch, only your last answer counts",
+                    inline=True)
     intro.add_field(name="\u23F3 Time", value=f"{SECONDS} seconds per question", inline=True)
-    intro.add_field(name="\U0001F3C6 Points", value="Right answer: 10 + up to 20 for speed. Fastest three get +5, +3, +1", inline=True)
+    intro.add_field(name="\U0001F3AF Points", value="Right answer: 10 + up to 20 for speed. Fastest three get +5, +3, +1",
+                    inline=True)
     intro.add_field(name="\U0001F525 Streaks", value=f"{STREAK_AT} right in a row: +{STREAK_BONUS} per answer", inline=True)
     intro.add_field(name="\U0001F501 Switching", value=f"-{SWITCH_COST} points every time you switch", inline=True)
-    if not game.stages:
-        intro.add_field(name="\U0001F5BC\uFE0F Pictures", value="Name the boss, the place or the item", inline=True)
-        intro.add_field(name="\U0001F451 Winners", value=f"Top {WINNERS} with the most points", inline=True)
+    intro.add_field(name="\U0001F451 Totals", value="Kept secret until the podium at the end", inline=True)
     intro.set_footer(text="Waiting for the host to start the quiz..." if host else "Starting in a moment...")
     await interaction.response.send_message(embed=intro)
     intro_msg = None
@@ -750,6 +740,25 @@ async def osrsquiz_cmd(interaction: discord.Interaction, quiz: str = "event",
     task = asyncio.create_task(run_game(Poster(interaction), game, intro_msg))
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
+
+
+@app_commands.command(name="osrsquiz", description="Start a quiz with random OSRS questions (quiz admins)")
+@app_commands.describe(questions=f"How many questions (default {DEFAULT_COUNT}, max 25)",
+                       host="You move on to each next question with a private host panel (default on)",
+                       panel="Get the host panel again for the quiz that is running",
+                       stop="Stop the quiz that is running")
+async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands.Range[int, 1, 25] = DEFAULT_COUNT,
+                       host: bool = True, panel: bool = False, stop: bool = False) -> None:
+    await start_quiz(interaction, False, questions, host, panel, stop)
+
+
+@app_commands.command(name="brainbattle", description="Start Santa's Christmas Brain Battle: 4 rounds (quiz admins)")
+@app_commands.describe(host="You move on with a private host panel (default on)",
+                       panel="Get the host panel again for the quiz that is running",
+                       stop="Stop the quiz that is running")
+async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False,
+                          stop: bool = False) -> None:
+    await start_quiz(interaction, True, 0, host, panel, stop)
 
 
 @app_commands.command(name="quizadmin", description="Owner only: add, remove or list quiz admins")
@@ -784,4 +793,5 @@ async def quizadmin_cmd(interaction: discord.Interaction, action: str, user: dis
 
 def setup_quiz(bot) -> None:
     bot.tree.add_command(osrsquiz_cmd)
+    bot.tree.add_command(brainbattle_cmd)
     bot.tree.add_command(quizadmin_cmd)
