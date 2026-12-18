@@ -50,6 +50,8 @@ ROUNDS = [
         ("What was the last Skill of the Week?", "Thieving", ["Hunter", "Agility", "Fishing"],
          WIKI + "Thieving_cape_detail.png"),
         ("What colour is The Safespot's banner?", "Red", ["Blue", "Green", "Gold"], None),
+        ("When was the last Safespot drop party?", "Yesterday", ["Last week", "Last month", "There has never been one"],
+         None),
         ("EnterQxQ is the leader, but who is the real boss?", "dyvaq99", ["killi0naire8", "Sir Var Rock", "beantown dad"],
          None),
         ("?eman eht si tahw ,sdrawkcab 09Bzew daer uoy fI", "wezB90", ["wezB09", "weZb90", "09Bzew"], None),
