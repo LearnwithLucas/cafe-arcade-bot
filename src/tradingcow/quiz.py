@@ -620,7 +620,7 @@ async def run_game(poster: Poster, game: Game, intro_msg=None) -> None:
             except discord.HTTPException:
                 pass
         if game.stages:
-            await round_intro(poster, game, 1)
+            await round_intro(poster, game, game.rounds[0].stage)
         await countdown_start(poster)
         for i in range(game.total):
             if game.stopped:
@@ -682,10 +682,12 @@ async def pick_from(store, key: str, pool: list[tuple], count: int, ident) -> li
     return picked
 
 
-def event_questions() -> list[Round]:
+def event_questions(start_round: int = 1) -> list[Round]:
     """The Brain Battle set: questions in the written order per round, answer options shuffled."""
     out = []
     for stage, (_, _, questions) in enumerate(quiz_event.ROUNDS, start=1):
+        if stage < start_round:  # restart part-way, e.g. after a crash
+            continue
         for q, a, w, img in questions:
             options = [a, *w]
             random.shuffle(options)
@@ -790,7 +792,7 @@ async def recover_after_restart(bot) -> None:
 
 
 async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool,
-                     private: bool = False) -> None:
+                     private: bool = False, start_round: int = 1) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
     # The quiz runs in whichever channel a quiz admin starts it.
     if not await is_quiz_admin(interaction):
@@ -809,13 +811,13 @@ async def start_quiz(interaction: discord.Interaction, event: bool, questions: i
         return
     host_line = f"Hosted by {interaction.user.mention}"
     if event:
-        game = Game(interaction.channel_id, interaction.user.id, event_questions(), host_mode=host,
+        game = Game(interaction.channel_id, interaction.user.id, event_questions(start_round), host_mode=host,
                     stages=[(name, blurb) for name, blurb, _ in quiz_event.ROUNDS], prizes=list(quiz_event.PRIZES))
         intro = discord.Embed(title=quiz_event.TITLE, color=COLOR, description=(
             f"**{quiz_event.SUBTITLE}**\n{host_line}: **{len(game.stages)} rounds, {game.total} questions**, "
             "all about OSRS and The Safespot!\n\n"
             + "\n".join(f"\U0001F384 Round {k}: {name} ({game.stage_size(k)})"
-                        for k, (name, _) in enumerate(game.stages, start=1))
+                        for k, (name, _) in enumerate(game.stages, start=1) if k >= start_round)
             + "\n\u2615 A short break after every round, with the top 3 so far"))
         winners = "  ".join(f"{MEDALS[k]} {p}" for k, p in enumerate(game.prizes))
     else:
@@ -867,9 +869,11 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
 
 @app_commands.command(name="brainbattle", description="Start Santa's Christmas Brain Battle: 4 rounds (quiz admins)")
 @app_commands.describe(host="You move on with a private host panel (default on)",
-                       panel="Get the host panel again for the quiz that is running")
-async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False) -> None:
-    await start_quiz(interaction, True, 0, host, panel)
+                       panel="Get the host panel again for the quiz that is running",
+                       start_round="Start at this round instead of round 1 (to pick up after a crash)")
+async def brainbattle_cmd(interaction: discord.Interaction, host: bool = True, panel: bool = False,
+                          start_round: app_commands.Range[int, 1, 4] = 1) -> None:
+    await start_quiz(interaction, True, 0, host, panel, start_round=start_round)
 
 
 @app_commands.command(name="brainbattletest", description="Private test run of the Brain Battle: only you see it")
