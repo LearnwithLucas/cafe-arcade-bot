@@ -39,8 +39,22 @@ QUIZ_CHANNEL_ID = int(os.getenv("OSRS_QUIZ_CHANNEL_ID", "1571254714836983848"))
 DEFAULT_COUNT = 15
 PICTURE_SHARE = 1 / 3  # about one question in three comes with a picture
 WINNERS = 3
-SECONDS = 20
-TICKS = (15, 10, 5, 3, 2, 1)  # seconds left at which the countdown card is updated
+SECONDS = 25
+TICKS = (20, 15, *range(10, 0, -1))  # seconds left at which the card updates: 20, 15, then every second from 10
+
+# Quiz admins: only they can start, stop or host a quiz. The owner is always an admin and is the only one
+# who can add or remove admins (/quizadmin). Added admins are kept in the bot's store.
+QUIZ_OWNER_ID = 1141661962929975326
+ADMINS_KEY = "quiz:admins"
+
+
+async def quiz_admins(store) -> set[int]:
+    raw = await store.get(ADMINS_KEY) or ""
+    return {QUIZ_OWNER_ID} | {int(x) for x in raw.split(",") if x.strip().isdigit()}
+
+
+async def is_quiz_admin(interaction: discord.Interaction) -> bool:
+    return interaction.user.id in await quiz_admins(interaction.client.store)
 PAUSE = 5  # host off: seconds between the reveal and the next question
 HOST_TIMEOUT = 300  # host on: reveal or move on by itself if the host does nothing for 5 minutes
 STREAK_AT, STREAK_BONUS = 3, 5
@@ -308,8 +322,7 @@ class HostPanel(discord.ui.View):
         self.add_item(stop)
 
     async def _guard(self, interaction: discord.Interaction) -> bool:
-        from .bot import can_configure  # late import, bot.py imports this module
-        if interaction.user.id != self.game.host_id and not can_configure(interaction):
+        if interaction.user.id != self.game.host_id and not await is_quiz_admin(interaction):
             await interaction.response.send_message("Only the quiz host can use this.", ephemeral=True)
             return False
         await interaction.response.defer()  # no new message; the game reposts the panel itself
@@ -407,20 +420,39 @@ async def play_round(poster: Poster, game: Game) -> None:
     msg = await poster.send(embed=open_card(game, SECONDS), view=AnswerView(game, game.index))
     await repost_panel(game)
 
+    pending: asyncio.Task | None = None
+
+    async def tick_edit(left: int) -> None:
+        try:
+            await msg.edit(embed=open_card(game, left))
+        except discord.HTTPException:
+            pass
+
     for tick in TICKS:  # live countdown and answer count
         await wait_any([game.lock_evt], max(0.0, ends - tick - time.monotonic()))
         if game.lock_evt.is_set():
             break
-        try:
-            await msg.edit(embed=open_card(game, tick))
-        except discord.HTTPException:
-            pass
+        # Edits run in the background so a slow or rate-limited edit never delays the timer.
+        # If the previous edit is still busy this tick is skipped.
+        if pending is None or pending.done():
+            pending = asyncio.create_task(tick_edit(tick))
     else:
         await wait_any([game.lock_evt], max(0.0, ends - time.monotonic()))
 
     game.set_state("locked")
+    if pending and not pending.done():
+        pending.cancel()
     rows, wrong = score_round(game)
-    await msg.edit(embed=answer_card(game, rows, wrong), view=None)
+    # Chat moves fast during an event, so the answer card is posted fresh at the bottom and the question
+    # card above is removed. If posting fails, the old card is edited in place instead.
+    try:
+        await poster.send(embed=answer_card(game, rows, wrong), allowed_mentions=discord.AllowedMentions.none())
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            await msg.edit(embed=answer_card(game, rows, wrong), view=None)
+    except discord.HTTPException:
+        await msg.edit(embed=answer_card(game, rows, wrong), view=None)
     game.set_state("revealed")
     await repost_panel(game)
 
@@ -540,13 +572,16 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     if interaction.channel_id != QUIZ_CHANNEL_ID:
         await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
         return
+    if not await is_quiz_admin(interaction):
+        await interaction.response.send_message("Only quiz admins can start or run the quiz. "
+                                                "Just press the answer buttons to play!", ephemeral=True)
+        return
     running = GAMES.get(interaction.channel_id)
     if stop or panel:
         if not running:
             await interaction.response.send_message("No quiz is running.", ephemeral=True)
             return
-        from .bot import can_configure  # late import, bot.py imports this module
-        if interaction.user.id != running.host_id and not can_configure(interaction):
+        if interaction.user.id != running.host_id and not await is_quiz_admin(interaction):
             await interaction.response.send_message("Only the quiz host can do that.", ephemeral=True)
             return
         if panel:
@@ -587,5 +622,36 @@ async def osrsquiz_cmd(interaction: discord.Interaction, questions: app_commands
     task.add_done_callback(TASKS.discard)
 
 
+@app_commands.command(name="quizadmin", description="Owner only: add, remove or list quiz admins")
+@app_commands.describe(action="What to do", user="Who (not needed for list)")
+@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
+                              app_commands.Choice(name="remove", value="remove"),
+                              app_commands.Choice(name="list", value="list")])
+async def quizadmin_cmd(interaction: discord.Interaction, action: str, user: discord.User | None = None) -> None:
+    if interaction.user.id != QUIZ_OWNER_ID:
+        await interaction.response.send_message("Only the quiz owner can manage quiz admins.", ephemeral=True)
+        return
+    store = interaction.client.store
+    admins = await quiz_admins(store)
+    if action != "list":
+        if user is None:
+            await interaction.response.send_message("Pick a user.", ephemeral=True)
+            return
+        if action == "add":
+            admins.add(user.id)
+        elif user.id == QUIZ_OWNER_ID:
+            await interaction.response.send_message("The owner is always an admin.", ephemeral=True)
+            return
+        else:
+            admins.discard(user.id)
+        await store.set(ADMINS_KEY, ",".join(str(a) for a in sorted(admins - {QUIZ_OWNER_ID})))
+    names = "\n".join(f"<@{a}>" + (" (owner)" if a == QUIZ_OWNER_ID else "") for a in sorted(admins))
+    done = {"add": f"Added {user.mention if user else ''}. ", "remove": f"Removed {user.mention if user else ''}. ",
+            "list": ""}[action]
+    await interaction.response.send_message(f"{done}Quiz admins:\n{names}", ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
 def setup_quiz(bot) -> None:
     bot.tree.add_command(osrsquiz_cmd)
+    bot.tree.add_command(quizadmin_cmd)
