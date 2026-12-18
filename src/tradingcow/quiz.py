@@ -19,7 +19,6 @@ import ast
 import asyncio
 import inspect
 import logging
-import os
 import random
 import time
 from dataclasses import dataclass, field
@@ -33,9 +32,6 @@ from .quiz_questions import QUESTIONS
 
 log = logging.getLogger("tradingcow.quiz")
 
-# Test channel only for now. A new variable name, so an old QUIZ_CHANNEL_ID on the host can't point it
-# back at the main quiz channel (1465420490758688769) by accident.
-QUIZ_CHANNEL_ID = int(os.getenv("OSRS_QUIZ_CHANNEL_ID", "1571254714836983848"))
 DEFAULT_COUNT = 15
 PICTURE_SHARE = 1 / 3  # about one question in three comes with a picture
 WINNERS = 3
@@ -747,9 +743,7 @@ async def recover_after_restart(bot) -> None:
 
 async def start_quiz(interaction: discord.Interaction, event: bool, questions: int, host: bool, panel: bool) -> None:
     """Shared by /osrsquiz (random questions) and /brainbattle (the 4-round event): same lobby, cards and panel."""
-    if interaction.channel_id != QUIZ_CHANNEL_ID:
-        await interaction.response.send_message(f"The quiz runs in <#{QUIZ_CHANNEL_ID}>.", ephemeral=True)
-        return
+    # The quiz runs in whichever channel a quiz admin starts it.
     if not await is_quiz_admin(interaction):
         await interaction.response.send_message("Only quiz admins can start or run the quiz. "
                                                 "Just press the answer buttons to play!", ephemeral=True)
