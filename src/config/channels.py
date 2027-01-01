@@ -18,16 +18,18 @@ EN_HUB_CHANNEL_ID = 1482998106898563092
 NL_HUB_CHANNEL_ID = 1482998054121377903
 
 # Discord game channels - English server
-WORD_CHAIN_CHANNEL_ID = 1481745881123520573
+WORD_CHAIN_CHANNEL_ID = 1481745881123520573   # #word-chain-and-flags (Word Chain + Geo Flags)
 WORDLE_CHANNEL_ID = 1481745735652474920
-UNSCRAMBLE_CHANNEL_ID = 1481745817021845607
-LEADERBOARD_CHANNEL_ID = 1523039716063182858
-ENGLISH_PRACTICE_GAME_CHANNEL_ID = 1523035685068607612
+UNSCRAMBLE_CHANNEL_ID = 0   # channel deleted Jan 2027 (unplayed since Oct); 0 = game off
+LEADERBOARD_CHANNEL_ID = EN_HUB_CHANNEL_ID   # old leaderboard channel no longer exists; panel lives in #games-guide
+ENGLISH_PRACTICE_GAME_CHANNEL_ID = 0   # channel no longer exists
 GEO_LEARNING_CHANNEL_ID = 0
-GEO_FLAGS_CHANNEL_ID = 1481763185668395263
-GEO_LANGUAGE_CHANNEL_ID = 1481763326164865087
+GEO_FLAGS_CHANNEL_ID = WORD_CHAIN_CHANNEL_ID   # #geo-flags merged into the word chain channel, Jan 2027
+# Bean commands (/cafe daily, beans, help, shop) run in the games guide since Jan 2027.
+EN_BEANS_CHANNEL_ID = EN_HUB_CHANNEL_ID
+GEO_LANGUAGE_CHANNEL_ID = 0   # channel no longer exists
 
-# Discord game channels - Dutch server
+# Discord game channels - Dutch server (all deleted in the Jan 2027 NL cleanup; kept for reference)
 DUTCH_WORDLE_CHANNEL_ID = 1482763022173995119
 DUTCH_UNSCRAMBLE_CHANNEL_ID = 1482763069238153419
 DUTCH_WORD_CHAIN_CHANNEL_ID = 1482763114842816765
@@ -50,19 +52,6 @@ DISCORD_GAME_INSTRUCTIONS: tuple[DiscordInstruction, ...] = (
         notes=("Type each 5-letter guess as a normal message in this channel.",),
     ),
     DiscordInstruction(
-        channel_id=UNSCRAMBLE_CHANNEL_ID,
-        marker="instructions:discord:unscramble:en:v1",
-        title="Unscramble",
-        body="Unscramble the letters before your guesses run out.",
-        commands=(
-            "/games unscramble_start - start your puzzle panel",
-            "/games unscramble_hint - reveal the first letter",
-            "/games unscramble_stop - stop your current round",
-            "/games unscramble_restart - start a fresh word",
-        ),
-        notes=("Type your answer as a normal message after the panel appears.",),
-    ),
-    DiscordInstruction(
         channel_id=WORD_CHAIN_CHANNEL_ID,
         marker="instructions:discord:word-chain:en:v1",
         title="Word Chain",
@@ -73,24 +62,10 @@ DISCORD_GAME_INSTRUCTIONS: tuple[DiscordInstruction, ...] = (
         notes=("Type each next word as a normal message in this channel.",),
     ),
     DiscordInstruction(
-        channel_id=ENGLISH_PRACTICE_GAME_CHANNEL_ID,
-        marker="instructions:discord:english-practice-game:en:v1",
-        title="English Practice Game",
-        body="Play the Learn with Lucas website practice game and use the games leaderboard to compare Discord game progress.",
-        commands=(
-            "https://learnwithlucas.com/english-practice-game/ - play the website game",
-            "/play - choose a Discord game",
-        ),
-        notes=(
-            "Website scores are not sent to Discord automatically yet.",
-            "Discord game scores appear in <#1523039716063182858>.",
-        ),
-    ),
-    DiscordInstruction(
         channel_id=GEO_FLAGS_CHANNEL_ID,
         marker="instructions:discord:geo-flags:en:v1",
         title="GeoGuessr Flags",
-        body="Guess the country from the flag challenge.",
+        body="Guess the country from the flag challenge. Word Chain is played in this channel too.",
         commands=(
             "/geoguessr flags_start - start a flag round",
             "/geoguessr flags_stop - stop your current round",
@@ -98,48 +73,7 @@ DISCORD_GAME_INSTRUCTIONS: tuple[DiscordInstruction, ...] = (
         ),
         notes=("Answer in this channel when a round is active.",),
     ),
-    DiscordInstruction(
-        channel_id=DUTCH_WORDLE_CHANNEL_ID,
-        marker="instructions:discord:wordle:nl:v1",
-        title="Woordle",
-        body="Raad het verborgen Nederlandse woord van 5 letters.",
-        commands=(
-            "/games wordle_nl_start - start de dagelijkse Woordle",
-            "/games wordle_nl_hint - onthul een letter",
-            "/games wordle_nl_restart - herstart de puzzel in dit kanaal",
-        ),
-        notes=("Typ elk woord van 5 letters als normaal bericht in dit kanaal.",),
-    ),
-    DiscordInstruction(
-        channel_id=DUTCH_NIET_GEEN_CHANNEL_ID,
-        marker="instructions:discord:niet-geen:nl:v1",
-        title="Niet vs Geen",
-        body="Oefen wanneer je 'niet' of 'geen' gebruikt.",
-        commands=(
-            "/nietgeen - start het spel",
-            "/stopnietgeen - stop je sessie",
-        ),
-    ),
-    DiscordInstruction(
-        channel_id=DUTCH_BIJVOEGLIJK_CHANNEL_ID,
-        marker="instructions:discord:bijvoeglijk:nl:v1",
-        title="Bijvoeglijk naamwoord",
-        body="Oefen -e of geen -e bij Nederlandse bijvoeglijke naamwoorden.",
-        commands=(
-            "/bijvoeglijk_start - start de quiz",
-            "/bijvoeglijk_stop - stop de quiz",
-        ),
-    ),
-    DiscordInstruction(
-        channel_id=DUTCH_DE_OF_HET_CHANNEL_ID,
-        marker="instructions:discord:de-of-het:nl:v1",
-        title="De of Het",
-        body="Oefen Nederlandse lidwoorden met korte uitleg na elke vraag.",
-        commands=(
-            "/deofhet_start - start de quiz",
-            "/deofhet_stop - stop de quiz",
-        ),
-    ),
+
 )
 
 

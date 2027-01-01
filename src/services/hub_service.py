@@ -26,8 +26,8 @@ class StartHereView(discord.ui.View):
         await interaction.response.send_message(
             "**Here's how to start each game:**\n\n"
             "Wordle -> go to <#1481745735652474920> and type `/games wordle_start`\n"
-            "Unscramble -> go to <#1481745817021845607> and type `/games unscramble_start`\n"
-            "Word Chain -> go to <#1481745881123520573> and type `/games wordchain_start`\n\n"
+            "Word Chain -> go to <#1481745881123520573> and type `/games wordchain_start`\n"
+            "Geo Flags -> go to <#1481745881123520573> and type `/geoguessr flags_start`\n\n"
             "Earn beans by playing. Check `/cafe beans` for your balance.\n"
             f"See the leaderboard in <#{LEADERBOARD_CHANNEL_ID}>.",
             ephemeral=True,
@@ -44,16 +44,16 @@ def build_en_hub_embed() -> discord.Embed:
             "**Wordle** | <#1481745735652474920>\n"
             "Guess the 5-letter word in 12 tries.\n"
             "Start: `/games wordle_start`\n\n"
-            "**Unscramble** | <#1481745817021845607>\n"
-            "Unscramble the word before your 3 guesses run out.\n"
-            "Start: `/games unscramble_start`\n\n"
             "**Word Chain** | <#1481745881123520573>\n"
             "Build a chain where each word starts with the last letter of the previous one.\n"
             "Start: `/games wordchain_start`\n\n"
+            "**Geo Flags** | <#1481745881123520573>\n"
+            "Guess the country from the flag.\n"
+            "Start: `/geoguessr flags_start`\n\n"
             "**Economy**\n"
             "Earn beans by playing and spend them in `/shop`.\n"
-            "Claim daily beans with `/cafe daily` in <#1481764812248842280>.\n\n"
-            f"**Leaderboard**: <#{LEADERBOARD_CHANNEL_ID}>"
+            "Claim daily beans with `/cafe daily` in this channel.\n\n"
+            "**Leaderboard**: see the panel in this channel."
         ),
     )
     embed.set_footer(text="Press the button below to get started.")
