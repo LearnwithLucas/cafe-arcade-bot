@@ -11,7 +11,6 @@ from src.config.channels import (
     DUTCH_NIET_GEEN_CHANNEL_ID,
     DUTCH_WORDLE_CHANNEL_ID,
     GEO_FLAGS_CHANNEL_ID,
-    UNSCRAMBLE_CHANNEL_ID,
     WORDLE_CHANNEL_ID,
     WORD_CHAIN_CHANNEL_ID,
 )
@@ -29,7 +28,6 @@ class PlayOption:
 
 EN_OPTIONS: tuple[PlayOption, ...] = (
     PlayOption("wordle", "Wordle", WORDLE_CHANNEL_ID, "/games wordle_start", "Daily 5-letter word puzzle.", 0),
-    PlayOption("unscramble", "Unscramble", UNSCRAMBLE_CHANNEL_ID, "/games unscramble_start", "Make the word from shuffled letters.", 0),
     PlayOption("wordchain", "Word Chain", WORD_CHAIN_CHANNEL_ID, "/games wordchain_start", "Build a chain from the last letter.", 0),
     PlayOption("geo_flags", "Geo Flags", GEO_FLAGS_CHANNEL_ID, "/geoguessr flags_start", "Guess the country from a flag.", 1),
 )

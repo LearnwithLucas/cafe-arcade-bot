@@ -15,6 +15,7 @@ from src.services.cooldowns import Cooldowns
 from src.services.rewards_service import RewardKey, RewardsService
 from src.platforms.discord.admin_commands import AdminCommands
 from src.db.repo.economy_repo import GUILD_EN, GUILD_NL
+from src.config.channels import EN_BEANS_CHANNEL_ID
 
 
 logger = logging.getLogger(__name__)
@@ -23,16 +24,17 @@ logger = logging.getLogger(__name__)
 # =====================
 # CHANNEL IDS (DISCORD)
 # =====================
+# English bean commands all run in #games-guide since Jan 2027 (old bean channels deleted).
 BEAN_COUNTER_CHANNEL_IDS = {
-    1481764812248842280,  # 🧮 bean-counter (English)
+    EN_BEANS_CHANNEL_ID,  # #games-guide (English)
     1482763329293520967,  # 🧮 bonen-teller (Dutch)
 }
 BEAN_HELP_CHANNEL_IDS = {
-    1481764898496053480,  # ❓ bean-help (English)
+    EN_BEANS_CHANNEL_ID,  # #games-guide (English)
     1482763682856439828,  # ❓ bonen-hulp (Dutch)
 }
 BEAN_SHOP_CHANNEL_IDS = {
-    1481764947787780298,  # 🛍️ bean-shop (English)
+    EN_BEANS_CHANNEL_ID,  # #games-guide (English)
     1482763754138501250,  # 🛍️ bonen-winkel (Dutch)
 }
 
